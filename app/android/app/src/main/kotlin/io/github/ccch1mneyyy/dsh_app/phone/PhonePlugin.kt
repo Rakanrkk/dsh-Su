@@ -1,5 +1,6 @@
 package io.github.ccch1mneyyy.dsh_app.phone
 
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundPreview
@@ -343,6 +344,8 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
             }
             "setEnabled" -> {
                 val enabled = call.argument<Boolean>("enabled") == true
+                val rootAutoGrant = enabled && BuildConfig.ROOT_RUNTIME
+                val autoTicket = if (rootAutoGrant) privilegedActions.select() else null
                 if (!enabled) {
                     control.stopSelfChecks()
                     privilegedActions.select()
@@ -351,7 +354,13 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                     control.background.cancelRootSelection()
                 }
                 if (enabled) {
-                    async(result) { control.background.preparePhoneEnable() && control.setEnabled(true) }
+                    async(result) {
+                        val ok = control.background.preparePhoneEnable() && control.setEnabled(true)
+                        if (ok && rootAutoGrant) io.execute {
+                            control.background.autoGrantSecureSettingsWithRoot { attached && privilegedActions.current(autoTicket!!) }
+                        }
+                        ok
+                    }
                 } else {
                     dispatchPhoneDisable(controlIo, io, { control.setEnabled(false) }, {
                         control.background.setBackgroundMode("off")["ok"] == true

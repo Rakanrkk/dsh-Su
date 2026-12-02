@@ -56,13 +56,15 @@ class LauncherManifestTest {
         assertTrue(mainActivity.children("meta-data").any { it.getAttribute("android:name") == "flutter_deeplinking_enabled" })
     }
 
-    @Test fun thePhoneShowsTheAppAsDshGo() {
+    @Test fun theAppLabelResolvesForRootAndDefaultBuilds() {
         val app = manifest().children("application").single()
-        // The name comes from build.gradle.kts: DSH Go, or DSH Go 测试 for a side test build.
-        assertEquals("\${appLabel}", app.getAttribute("android:label"))
+        // Root builds use dshAppLabel (DSH SU). Side builds keep DSH Go 测试 through the same placeholder.
+        assertEquals("\${dshAppLabel}", app.getAttribute("android:label"))
         val gradle = File("build.gradle.kts").readText()
-        assertTrue(gradle.contains("manifestPlaceholders[\"appLabel\"] = if (sideBuild) \"DSH Go 测试\" else \"DSH Go\""))
-        // Notification titles say the same name.
+        assertTrue(gradle.contains("val rootRuntime = (project.findProperty(\"dsh.rootRuntime\") as? String) == \"true\""))
+        assertTrue(gradle.contains("\"DSH SU\""))
+        assertTrue(gradle.contains("\"DSH Go 测试\""))
+        assertTrue(gradle.contains("dshAppLabel"))
         assertEquals("DSH Go", AppStrings.APP_NAME)
         // Launcher entries, Recents and the share sheet all take the application's label.
         for (element in app.children("activity") + app.children("activity-alias")) {

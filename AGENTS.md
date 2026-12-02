@@ -1,6 +1,6 @@
 # AGENTS.md
 
-dsh-Go 是 DeepSeek Harness 的手机应用：Flutter 原生界面 + 纯 Dart 客户端 + 打过补丁的 DSH 引擎运行时。Android 版在 PRoot 里运行 `dsh web`；鸿蒙版共用同一套 Dart，宿主是 ArkTS（`app/ohos/`），引擎跑在 App 进程内的 Node 里（`runtime/ohos/`，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [docs/architecture.md](docs/architecture.md)。
+dsh-Su 是 DeepSeek Harness（上游 [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)）的 Android fork：Flutter 原生界面 + 纯 Dart 客户端 + 打过补丁的 DSH 引擎运行时（在 PRoot 里运行 `dsh web`），聚焦 root 运行时，与上游长期平行开发。鸿蒙版共用同一套 Dart，宿主是 ArkTS（`app/ohos/`），引擎跑在 App 进程内的 Node 里（`runtime/ohos/`，见 [docs/architecture.md §3B](docs/architecture.md)）。改动前先读 [CONTRIBUTING.md](CONTRIBUTING.md)（贡献与验证契约）与 [docs/architecture.md](docs/architecture.md)。
 
 ## 仓库布局
 
@@ -40,14 +40,6 @@ CI（`.github/workflows/ci.yml`）在 PR 上跑通用检查和改动涉及的部
 
 ## 硬规则
 
-### 不接受外部 PR（最高优先级）
-
-- 本仓库**暂不接受任何外部 Pull Request**（代码、文档、配置、模板都不收）。
-- **禁止合并任何外部 PR**：不得用 `gh pr merge`、GitHub API、网页合并、rebase 或 cherry-pick 把外部提交带进 `main`。
-- **禁止替用户创建 PR**，除非用户在当次对话里明确要求。
-- 收到外部 PR：关闭它并回复"暂不接受外部 PR，请改用 issue 提供建议"。入口检查（`.github/workflows/pr-gate.yml`）会自动关闭外部 PR；人工按同一政策处理，不要"先合并再说"。
-- 不要因为某个 issue 有了实现，就自动把实现包装成 PR 合入。
-
 ### 源码、生成物与运行时补丁
 
 - 不手改生成物：`app/build/`、`.dart_tool/`、生成的 l10n 产物等；改输入后运行对应生成器。
@@ -71,6 +63,15 @@ CI（`.github/workflows/ci.yml`）在 PR 上跑通用检查和改动涉及的部
 - ArkTS 按严格模式写：for-of 变量显式类型、子类传给 `Error` 参数要 `as Error`、静态方法不用 `this`。改了 `app/ohos/` 就跑 `check-arkts.sh`。
 - 签名材料（`.p12`、证书、profile）只放仓库外（`DSH_OHOS_SIGN`），不入库、不回显。
 
+### 上游同步与小补丁集
+
+- 持续同步上游是本项目的开发要求。实现功能时优先复用上游已有逻辑和接口，将 root 专有行为集中在少数独立模块，上游文件仅做必要接入；避免复制上游流程形成两套实现，避免无关重构、重命名和格式化。每次变更应检查对后续上游合并的影响。
+- 优先使用成熟开源组件和上游实现，不重复造轮子；没有合适现成组件时允许必要自写或 DSH 专用薄适配，以总体最佳为准。找到现成组件时，可以替换既有自写实现，按综合稳定性、上游改动面、自维护量、接入成本和维护成本判断，不受沉没成本限制；不为套用组件增加复杂度。
+- dsh-Su 按上游之上的小补丁集维护：主题仅限 root 启动生命周期、独立身份品牌更新源、必要 root 默认行为和权限简化；共享 argv、patch、token ready、log、chat、plugins 逻辑直接复用。保持少量主题清晰的 Git 提交，必要时可用 `git format-patch` 导出，不引入新补丁工具，不重写已推送历史。
+- 上游同步沿用现有 Git 与 PR 流程，保留双方历史，并对实际受影响功能做定向验证。当前缺陷继续定点修，不整套重写。
+- 每次上游同步都单独审查后再合入，不自动合并上游。
+- main 是已验证代码和正常发布的主线。功能与上游整合使用短期分支或隔离工作树，定向验证后及时合入 main，不长期用 root-runtime 等独立分支代替主线；已完整合入 main 且无活跃使用者的临时分支及时清理，未合入提交或他人正在使用的分支先保留。
+
 ### 凭据与隐私
 
 - 不记录、不回显、不持久化完整 API key、token、cookie、登录态。
@@ -86,6 +87,16 @@ CI（`.github/workflows/ci.yml`）在 PR 上跑通用检查和改动涉及的部
 - 未经要求不 commit、不 push、不打 tag、不发布。
 - 不 force push `main` 或重写共享历史，除非用户在当前对话里明确要求；重写后必须重建受影响的分支与 PR。
 
+### 会话分工
+
+- 主会话只做编排：拆分任务、派发子代理、整合与验收结果，不直接修改文件。
+- Git staging 与 commit 由 Git 执行代理独占，其余代理不执行任何 Git 写操作。
+
+### 模拟器优先
+
+- 验证优先用仓库的模拟器环境（`tooling/` 下的模拟器脚本），能代表目标行为时不再占用真机。
+- 模拟器覆盖不了的行为（真实 root 权限、硬件交互、厂商差异化环境）按「真机验证」执行。
+
 ### 真机验证
 
 - Flutter widget 测试需要对应架构的 Flutter 引擎；只有桌面端（x86_64）而设备是 arm64 时，明确写"未运行"及原因。
@@ -98,7 +109,7 @@ CI（`.github/workflows/ci.yml`）在 PR 上跑通用检查和改动涉及的部
 
 1. **防止回归**：优先检查新增 Bug、竞态、资源泄漏、性能退化、兼容性问题，特别关注共享层（`packages/dsh_client`、bridge、runtime 补丁）对既有主机连接方式的影响。
 2. **避免过度设计**：识别重复实现、无必要的抽象、冗余封装和过度防御性编程；只在存在更简单等效方案时报告，不误判必要的安全校验和错误处理。
-3. **严格控制范围**：改动应围绕目标与关联 issue，不夹带无关重构、格式化、依赖升级或其他功能修改；必要的测试和文档同步除外。
+3. **严格控制范围**：改动应围绕目标与关联 issue，不夹带无关重构、格式化、依赖升级或其他功能修改；必要的测试和文档同步除外。检查是否复制上游流程、把 root 行为散入共享文件、破坏可导出的补丁序列或阻碍后续上游合并。
 4. **保证实质价值**：关注无效代码、重复逻辑、无意义拆分和缺乏有效断言的测试；不以代码行数或提交次数判断贡献，不推测贡献者动机。
 5. **审查必须有据**：只报告本次改动引入的实质问题，说明具体位置、触发条件和实际影响，优先给最小修复建议。
 
@@ -118,7 +129,7 @@ CI（`.github/workflows/ci.yml`）在 PR 上跑通用检查和改动涉及的部
 - 不为自己造流程：冻结清单、签名台账、状态快照、验收报告，除非用户要求。
 - 不建 v1 / v2 / final 这类并行目录；直接改原文件，历史交给 git。
 - 出问题先读真实输出定位根因，不靠加重试掩盖；改一处就重跑确认，通过后再跑几次看稳定。
-- 本节与上面硬规则冲突时以硬规则为准（Git 安全、外部 PR 政策、真机验证、双语同步）。
+- 本节与上面硬规则冲突时以硬规则为准（Git 安全、上游同步、真机验证、双语同步）。
 
 ## 技能与流程
 

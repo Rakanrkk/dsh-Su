@@ -159,12 +159,21 @@ List<AccessItem> accessItemsFor(AccessFeature feature, String? vendor) {
   ];
 }
 
+bool rootManagedAccess(AccessItem item) => const {
+  AccessItem.mic,
+  AccessItem.storage,
+  AccessItem.notifications,
+  AccessItem.battery,
+  AccessItem.accessibility,
+  AccessItem.overlay,
+}.contains(item);
+
 /// Everything [features] need, each item once, in walk order.
-List<AccessItem> accessWalk(Iterable<AccessFeature> features, String? vendor) {
+List<AccessItem> accessWalk(Iterable<AccessFeature> features, String? vendor, {bool rootRuntime = false}) {
   final wanted = {for (final f in features) ...accessItemsFor(f, vendor)};
   return [
     for (final item in AccessItem.values)
-      if (wanted.contains(item)) item,
+      if (wanted.contains(item) && (!rootRuntime || !rootManagedAccess(item))) item,
   ];
 }
 
@@ -174,6 +183,7 @@ class AccessReadings {
   const AccessReadings({
     this.vendor,
     this.appLabel,
+    this.rootRuntime = false,
     this.mic,
     this.storage,
     this.notifications,
@@ -193,6 +203,7 @@ class AccessReadings {
 
   /// The app's name as system settings list it.
   final String? appLabel;
+  final bool rootRuntime;
   final bool? mic;
   final bool? storage;
   final bool? notifications;
@@ -239,6 +250,13 @@ AccessState? accessStateOf(AccessItem item, AccessReadings readings, Set<AccessI
     false => AccessState.off,
     null => null,
   };
+}
+
+AccessState? accessSettingsStateOf(AccessItem item, AccessReadings readings, Set<AccessItem> visited) {
+  final state = accessStateOf(item, readings, visited);
+  if (!readings.rootRuntime || !rootManagedAccess(item)) return state;
+  if (state == AccessState.on) return null;
+  return state ?? AccessState.unknown;
 }
 
 /// The step of 「先允许受限制的设置」 the accessibility page is on, 1-based
@@ -342,6 +360,7 @@ class SystemAccessDriver implements AccessDriver {
     return AccessReadings(
       vendor: settings?.vendor,
       appLabel: settings?.label,
+      rootRuntime: ref.read(localRuntimeProvider).status.rootRuntime,
       mic: await mic,
       storage: await storage,
       notifications: await notify,
@@ -376,6 +395,10 @@ class SystemAccessDriver implements AccessDriver {
           if (again) return ref.read(phoneProvider.notifier).openAppDetails();
           return true;
         case AccessItem.notifications:
+          if (ref.read(localRuntimeProvider).status.rootRuntime &&
+              await ref.read(chatAlertsProvider.notifier).retryFailedNotifications()) {
+            return true;
+          }
           final notify = ref.read(notifyChannelProvider);
           if (again || androidSystemFeaturesOn(ref.read(operatingSystemProvider))) return notify.openSettings();
           // The system's dialog; refused, the step says so and 重试 comes back
@@ -590,7 +613,7 @@ class AccessSetupController extends Notifier<AccessSetup> {
 
     var restart = false;
     if (features.contains(AccessFeature.files) &&
-        readings.storage == true &&
+        (readings.storage == true || readings.rootRuntime) &&
         !ref.read(settingsProvider).phoneStorage) {
       await attempt(() => ref.read(settingsProvider.notifier).setPhoneStorage(true));
       restart = true;

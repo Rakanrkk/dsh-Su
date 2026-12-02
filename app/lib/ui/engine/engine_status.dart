@@ -84,6 +84,7 @@ String? humanizeRuntimeError(String? raw) {
   for (final prefix in const ['install failed: ', 'start failed: ']) {
     if (text.startsWith(prefix)) text = text.substring(prefix.length);
   }
+  if (text == 'root unavailable') return appL10n.a11yRestoreNeedsGrant;
   if (text.startsWith('runtime_upgrade_blocked:')) {
     return switch (text.substring('runtime_upgrade_blocked:'.length)) {
       'base' => appL10n.phoneRuntimeUpgradeBase,

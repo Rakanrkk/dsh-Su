@@ -10,6 +10,8 @@ import '../shell/golden_harness.dart';
 import 'harness.dart';
 import 'support.dart';
 
+const _rootRuntime = bool.fromEnvironment('DSH_ROOT_RUNTIME');
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
@@ -31,12 +33,14 @@ void main() {
     expect((await SharedPreferences.getInstance()).getBool(phoneBackgroundGuideSeenKey), isTrue);
   });
 
-  testWidgets('a blocked dedicated confirmation channel is not shown as allowed', (tester) async {
+  testWidgets('a blocked dedicated confirmation channel is not shown as allowed', skip: _rootRuntime, (tester) async {
     final h = await pumpPhone(
       tester,
       const PhoneControlScreen(),
       native: FakePhoneNative(status: {...phoneStatus(a11y: true), 'confirmationNotifications': false}),
     );
+    expect(find.text('无障碍服务'), findsOneWidget);
+    expect(find.descendant(of: find.byType(PhoneStepRow), matching: find.byType(DoneMark)), findsNothing);
     expect(find.text('请允许手机操控通知的弹出提醒'), findsOneWidget);
     final row = find.ancestor(of: find.text('通知'), matching: find.byType(PhoneStepRow));
     expect(find.descendant(of: row, matching: find.byType(DoneMark)), findsNothing);
@@ -46,6 +50,20 @@ void main() {
     h.native!.push({...phoneStatus(a11y: true), 'confirmationNotifications': true});
     await settlePhone(tester);
     expect(find.text('通知'), findsNothing);
+  });
+
+  testWidgets('root runtime still shows failed phone readbacks as setup steps', skip: !_rootRuntime, (tester) async {
+    await pumpPhone(
+      tester,
+      const PhoneControlScreen(),
+      native: FakePhoneNative(
+        status: {...phoneStatus(enabled: true, a11y: false), 'rootRuntime': true, 'confirmationNotifications': false},
+      ),
+    );
+    expect(find.text('无障碍服务'), findsOneWidget);
+    expect(find.widgetWithText(PhoneStepRow, '请允许手机操控通知的弹出提醒'), findsOneWidget);
+    expect(find.descendant(of: find.byType(PhoneStepRow), matching: find.byType(DoneMark)), findsNothing);
+    expect(find.textContaining('允许手机操控通知'), findsOneWidget);
   });
 
   testWidgets('the help remains scrollable on a narrow screen with large text', (tester) async {

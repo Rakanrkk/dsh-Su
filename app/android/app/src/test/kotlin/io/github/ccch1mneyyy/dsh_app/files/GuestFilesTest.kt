@@ -40,6 +40,35 @@ class GuestFilesTest {
         assertEquals(path, expected.readText(), actual.readText())
     }
 
+    @Test
+    fun resolvesRelativeSymlinkFromItsGuestParent() {
+        val result = GuestFiles.resolveGuestSegments("/root/link/item") { path ->
+            if (path == listOf("root", "link")) "../var" else null
+        }
+
+        assertEquals(listOf("var", "item"), result)
+    }
+
+    @Test
+    fun resolvesAbsoluteSymlinkFromGuestRoot() {
+        val result = GuestFiles.resolveGuestSegments("/root/link/item") { path ->
+            if (path == listOf("root", "link")) "/usr/share" else null
+        }
+
+        assertEquals(listOf("usr", "share", "item"), result)
+    }
+
+    @Test
+    fun limitsSymlinkLoopsAndClampsParentTraversalAtGuestRoot() {
+        val loop = GuestFiles.resolveGuestSegments("/loop") { path ->
+            if (path == listOf("loop")) "/loop" else null
+        }
+        val clamped = GuestFiles.resolveGuestSegments("/../../etc/file") { null }
+
+        assertNull(loop)
+        assertEquals(listOf("etc", "file"), clamped)
+    }
+
     @Test fun regularGuestFileResolvesWithoutLinks() {
         val image = file("root/workspace/image.png")
         assertResolved(image, "/root/workspace/image.png")
@@ -238,5 +267,19 @@ class GuestFilesTest {
 
         assertNull(resolve("/sdcard/shared"))
         assertNull(resolve("/root/shared"))
+    }
+
+    @Test fun sharedStoragePathsDoNotUseRootExport() {
+        assertEquals(false, GuestFiles.isRootfsPath("/sdcard/Download/file"))
+        assertEquals(false, GuestFiles.isRootfsPath("/storage/emulated/0/file"))
+        assertEquals(true, GuestFiles.isRootfsPath("/sdcard/../root/workspace/file"))
+        assertEquals(true, GuestFiles.isRootfsPath("/root/workspace/file"))
+    }
+
+    @Test fun rootFallbackUsesAbsoluteGuestNamespacePathsOnly() {
+        assertEquals(true, GuestFiles.isGuestRootPath("/root/workspace/root-owned.bin"))
+        assertEquals(true, GuestFiles.isGuestRootPath("/sdcard/Download/file"))
+        assertEquals(true, GuestFiles.isGuestRootPath("/tmp/outside-guest-root"))
+        assertEquals(false, GuestFiles.isGuestRootPath("relative/file"))
     }
 }

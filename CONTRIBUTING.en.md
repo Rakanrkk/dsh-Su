@@ -2,19 +2,14 @@
 
 [中文](CONTRIBUTING.md) · [Project overview](README.en.md)
 
-## No external pull requests for now
+## Pull requests welcome
 
-This repository currently **does not accept any external pull requests** (code, docs, configuration or templates).
+External pull requests are accepted. This fork (Rakanrkk/dsh-Su) is developed in parallel with upstream [ccch1mneyyy/dsh-Go](https://github.com/ccch1mneyyy/dsh-Go); upstream changes arrive as periodically generated `chore/upstream-sync-*` PRs that are reviewed one by one — no automatic merges or releases.
 
-- External PRs are closed automatically by the intake check, see `.github/workflows/pr-gate.yml`.
-- For feature ideas, improvements or bug reports, please [open an issue](https://github.com/ccch1mneyyy/dsh-Go/issues/new/choose) with the use case and expected behavior.
-- Internal PRs by the maintainer (and maintainer agents) are unaffected.
-
-This is temporary; this page will be updated when external PRs reopen.
-
-## Welcome
-
-Contributions through issues are welcome — bug reports, documentation and translation improvements, tests, or plugin work. For larger changes to protocols, data formats or permissions, explain the problem and proposed approach before implementation so work can be coordinated.
+- Read "Keep changes focused" and "Open a PR" below before starting.
+- For feature ideas, improvements or bug reports, please [open an issue](https://github.com/Rakanrkk/dsh-Su/issues/new/choose) with the use case and expected behavior.
+- For larger changes to protocols, data formats or permissions, open an issue first to align on the problem and approach.
+- CI selects checks by change surface (`.github/workflows/ci.yml`); run the same checks locally before submitting.
 
 ## Report an issue
 
@@ -34,6 +29,8 @@ Follow [README.en.md](README.en.md) to prepare the toolchain and runtime. Ordina
 ## Keep changes focused
 
 Use one PR for one independently reviewable problem. Explain the old behavior, its trigger and the resulting behavior. Keep unrelated renames, formatting and directory moves out of the change.
+
+Keeping upstream sync easy is a development requirement for this project. Reuse existing upstream logic and interfaces when implementing features, keep root-specific behavior in a small set of independent modules, and touch upstream files only for necessary integration. Avoid duplicating upstream flows into a second implementation, as well as unrelated refactoring, renaming and formatting. Check every change for its effect on later upstream merges. Prefer mature open-source components and upstream implementations instead of reinventing them; when no suitable component exists, necessary custom work or a thin DSH-specific adapter is acceptable, and the overall best option wins. A suitable existing component may replace prior custom work; judge replacement by overall stability, upstream diff surface, self-maintenance, integration cost and maintenance cost, without letting sunk cost decide, and do not add complexity merely to use a component. Maintain dsh-Su as a small patch set on top of upstream, limited to root launch lifecycle, independent identity/branding/update source, necessary root defaults, and permission simplification. Reuse shared argv, patch, token-ready, log, chat and plugins logic directly, keep a small number of clearly scoped Git commits, and export them with `git format-patch` when useful. Upstream sync follows the existing Git and PR flow, preserves both histories, and uses targeted validation for affected functionality.
 
 - Maintain interface text in the existing Chinese and English structure. Prefer existing components and icons.
 - Add tests that cover behavior changes. For text or layout-only changes, provide relevant checks or screenshots.
@@ -113,6 +110,10 @@ Complete the default PR template in Chinese or English:
 3. Checks actually run, their results and remaining verification gaps.
 4. Before-and-after screenshots or recordings for UI changes, using test data with private content removed.
 5. Sources and licenses of new content, and any notices that must be updated.
+6. Effects on upstream merging: whether root-specific behavior stays in a few independent modules, whether shared flows reuse upstream code, and whether unrelated refactoring, renaming or formatting was introduced.
+7. Whether mature open-source components or upstream implementations were preferred; when no component fits, whether custom work or a thin adapter is the overall best option; when replacing custom work, whether the component, overall stability, upstream diff surface, self-maintenance, integration cost, maintenance cost and migration effects are explained.
+
+Confirm each item on the PR template checklist; CI runs the checks matching your change surface, and running the same commands locally covers most verification in advance.
 
 Review the diff for credentials, personal configuration, real conversations, device serial numbers, build caches and private operations notes. Review diagnostic files and logs manually as well; automatic redaction is not a guarantee.
 

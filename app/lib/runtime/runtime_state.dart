@@ -196,6 +196,11 @@ class LocalRuntimeController extends Notifier<LocalRuntimeState> {
     );
   }
 
+  Future<int> startOwned() {
+    final settings = ref.read(settingsProvider);
+    return _bridge.startOwned(phoneStorage: settings.phoneStorage, visualReplies: settings.visualReplies);
+  }
+
   /// Starts in [mode]; [EngineMode.normal] from safe mode begins the two-minute trial.
   Future<void> startIn(EngineMode mode) {
     final settings = ref.read(settingsProvider);
@@ -220,7 +225,14 @@ class LocalRuntimeController extends Notifier<LocalRuntimeState> {
     }
   }
 
+  Future<int> startInOwned(EngineMode mode) {
+    final settings = ref.read(settingsProvider);
+    return _bridge.startOwned(phoneStorage: settings.phoneStorage, visualReplies: settings.visualReplies, mode: mode);
+  }
+
   Future<void> stop() => _bridge.stop();
+
+  Future<void> stopOwnedStart(int ticket) => _bridge.stopOwnedStart(ticket);
 
   Future<void> reset() => resetKeeping(const ResetKeep());
 

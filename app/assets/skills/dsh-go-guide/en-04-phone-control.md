@@ -97,7 +97,7 @@ Expand **More settings** on the phone control page, then adjust it under **Float
 - **Screen edge glow**: on by default. Turned off, no light runs round the screen while DSH works.
 - **Collapse when idle**: off by default, so the bar folds only when you tap it. Turned on, the card closes after a few untouched seconds and the capsule then shrinks to a ball, opening by itself when you need to approve something.
 - **Show in the system island**: on by default, and only available on phones with an island of their own. On, progress shows in the system's island instead of the floating bar; it needs notifications allowed, **Live activity** on and the phone's island permission; without them the floating bar shows as usual.
-- **Back to DSH Go when done**: on by default. When the reply ends and the app is in the background, it tries to bring you back to that chat. If the system blocks background windows, use the notification; see Confirmations and return below.
+- **Back to DSH SU when done**: on by default. When the reply ends and the app is in the background, it tries to bring you back to that chat. If the system blocks background windows, use the notification; see Confirmations and return below.
 
 Whatever the settings, the bar closes when the reply ends.
 
@@ -146,7 +146,7 @@ Once phone control is on, this row is under **More settings** on the phone contr
 
 When a step needs your decision, DSH Go shows a card. If the card is unavailable, it tries a notification or returns to the app. Allow phone-control notifications and pop-up alerts in system settings. Some phones also offer a permission to display pop-up windows while running in the background; allowing it can help the app return. Menu names vary by system version.
 
-If the app doesn't return after a task finishes, tap **Task complete · View result** in the notification. If the system blocks notifications or background windows, open DSH Go yourself to see the result. Turning on **Back to DSH Go when done** doesn't guarantee that the system will allow it.
+If the app doesn't return after a task finishes, tap **Task complete · View result** in the notification. If the system blocks notifications or background windows, open DSH Go yourself to see the result. Turning on **Back to DSH SU when done** doesn't guarantee that the system will allow it.
 
 ## App rules
 

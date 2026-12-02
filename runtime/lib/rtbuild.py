@@ -7,6 +7,7 @@ inputs it reads; downloaded archives are treated as data.
 """
 import argparse
 import gzip
+import glob
 import hashlib
 import io
 import json
@@ -24,11 +25,12 @@ import zlib
 EM_NAMES = {3: "i386", 40: "arm", 62: "x86-64", 183: "aarch64"}
 NPMMIRROR = "https://registry.npmmirror.com/"
 NPMJS = "https://registry.npmjs.org/"
-# `dsh web` overlay (passed with --patch by the launch command): plugin-install registries and
-# the dsh-go-bridge plugin row.
+# `dsh web` overlay (passed with --patch by the launch command): plugin-install registries,
+# the dsh-go-bridge plugin row and the Root-only dsh-su plugin row.
 DSH_WEB_PATCH = "/etc/dsh-app/dsh-web.patch.yml"
 # Where runtime/bridge/dsh-go-bridge lands in the rootfs (loaded by absolute path from the overlay).
 DSH_GO_BRIDGE = "/opt/dsh-go/dsh-go-bridge"
+DSH_SU_PLUGIN = "/opt/dsh-go/dsh-su-tools"
 # runtime/boot/boot-cache.mjs: path cache for `dsh web` while it boots, preloaded by the dsh shim.
 BOOT_CACHE = "/opt/dsh-go/boot-cache.mjs"
 BOOT_CACHE_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "boot", "boot-cache.mjs")
@@ -817,10 +819,13 @@ def cmd_deb_extract(args):
 # rootfs assembly
 # ---------------------------------------------------------------------------
 class Entry:
-    __slots__ = ("kind", "mode", "data", "path", "link", "origin")
+    # uid/gid carry the numeric source identity: None = no source identity, resolved
+    # to root (0/0) before the archive is written and counted in report["identity"].
+    __slots__ = ("kind", "mode", "data", "path", "link", "origin", "uid", "gid")
 
-    def __init__(self, kind, mode, data=None, path=None, link=None, origin=""):
+    def __init__(self, kind, mode, data=None, path=None, link=None, origin="", uid=None, gid=None):
         self.kind, self.mode, self.data, self.path, self.link, self.origin = kind, mode, data, path, link, origin
+        self.uid, self.gid = uid, gid
 
     def size(self):
         if self.kind != "file":
@@ -842,6 +847,110 @@ def direct_native_inventory(entries):
             entry.data = entry.read()
             files["/" + path] = hashlib.sha256(entry.data).hexdigest()
     return {"schema": 1, "files": files}
+
+
+def bundled_plugins(source_root):
+    """Read manifest, declared entry and version for a copied plugin source tree."""
+    with open(os.path.join(source_root, "package.json"), "rb") as source:
+        manifest = json.load(source)
+    name = manifest.get("name")
+    version = manifest.get("version")
+    if not isinstance(name, str) or not name:
+        raise ValueError("bundled plugin package.json has no package name")
+    if not isinstance(version, str) or not version:
+        raise ValueError("bundled plugin package.json has no version")
+    entry = (manifest.get("exports") or {}).get(".") or manifest.get("main")
+    if not isinstance(entry, str) or not entry:
+        raise ValueError("bundled plugin package.json has no entry")
+    return name, version, entry
+
+
+def plugin_peer_links(source_root):
+    """Return the host-provided peer packages a bundled plugin imports by bare specifier."""
+    with open(os.path.join(source_root, "package.json"), "rb") as source:
+        manifest = json.load(source)
+    peers = manifest.get("peerDependencies")
+    if not isinstance(peers, dict):
+        return ()
+    return tuple(sorted(peers))
+
+
+def plugin_rows(destinations):
+    """Return the `id`/`name` overlay rows for copied plugins, sorted by id."""
+    rows = []
+    for directory, source_root in destinations:
+        name, _, entry = bundled_plugins(source_root)
+        rows.append((name, os.path.normpath(os.path.join(directory, entry)).replace(os.sep, "/")))
+    return tuple(sorted(rows))
+
+
+def production_files(source_root):
+    """Return the regular files declared for assembly, without tests or package output."""
+    with open(os.path.join(source_root, "package.json"), "rb") as source:
+        manifest = json.load(source)
+    _, _, entry = bundled_plugins(source_root)
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("bundled plugin package.json has no production files list")
+
+    normalized = set()
+    for pattern in files:
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("bundled plugin files contains an invalid pattern")
+        source = pattern.lstrip("./")
+        candidates = sorted(glob.glob(os.path.join(source_root, source), recursive=True))
+        if not candidates:
+            continue
+        for path in candidates:
+            if os.path.isfile(path):
+                normalized.add(os.path.relpath(path, source_root).replace(os.sep, "/"))
+            elif os.path.isdir(path):
+                for dirpath, _, filenames in os.walk(path):
+                    for filename in filenames:
+                        relative = os.path.relpath(os.path.join(dirpath, filename), source_root)
+                        normalized.add(relative.replace(os.sep, "/"))
+
+    entry_relative = entry.lstrip("./")
+    entry_candidates = glob.glob(os.path.join(source_root, entry_relative), recursive=True)
+    if not any(os.path.isfile(path) for path in entry_candidates):
+        raise ValueError("bundled plugin entry is not a production file: " + entry)
+    normalized.add(entry_relative)
+    for export in (manifest.get("exports") or {}).values():
+        if isinstance(export, str) and export != entry:
+            export_relative = export.lstrip("./")
+            export_candidates = glob.glob(os.path.join(source_root, export_relative), recursive=True)
+            if not any(os.path.isfile(path) for path in export_candidates):
+                raise ValueError("bundled plugin export is not a production file: " + export)
+            normalized.add(export_relative)
+    return tuple(sorted(normalized))
+
+
+def cmd_plugin_input(args):
+    for relative in production_files(args.source):
+        digest = hashlib.sha256(open(os.path.join(args.source, relative), "rb").read()).hexdigest()
+        print("%s  %s" % (digest, relative))
+
+
+def cmd_plugin_report(args):
+    _, version, _ = bundled_plugins(args.source)
+    paths = production_files(args.source)
+    peers = plugin_peer_links(args.source)
+    json.dump({"version": version, "files": list(paths), "peerLinks": list(peers)},
+              sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
+def add_plugin_files(entries, source_root, dest_root):
+    """Copy exactly the production files and host-provided peer links into the rootfs."""
+    for relative in production_files(source_root):
+        path = os.path.join(source_root, relative)
+        mode = 0o755 if os.access(path, os.X_OK) else 0o644
+        st = os.lstat(path)
+        entries[posixpath.join(dest_root, relative)] = Entry("file", mode, path=path, origin="plugin",
+                                                             uid=st.st_uid, gid=st.st_gid)
+    for peer in plugin_peer_links(source_root):
+        entries[posixpath.join(dest_root, "node_modules", peer)] = Entry(
+            "symlink", 0o777, link="/opt/dsh/node_modules/" + peer, origin="plugin")
 
 
 def norm_member(name):
@@ -992,7 +1101,8 @@ def bridge_shared_rows():
                         "name: %s/lib/companion/full-context.js" % DSH_GO_BRIDGE)
 
 
-def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridge=False):
+def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridge=False,
+                    with_plugins=()):
     """Files dsh-app adds to the rootfs. Kept here so the recipe lives in one place."""
     E = {}
 
@@ -1087,6 +1197,10 @@ def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridg
                       "    - id: dsh-go-bridge\n"
                       "      name: %s/lib/index.js\n" % DSH_GO_BRIDGE)
             patch += bridge_shared_rows()
+        if with_plugins:
+            patch += "#\n# Bundled plugins, loaded by path.\n"
+            for plugin_id, source in with_plugins:
+                patch += "- insert:\n    - id: %s\n      name: %s\n" % (plugin_id, source)
         f(DSH_WEB_PATCH.lstrip("/"), patch)
     d("root/.dsh", 0o700)
     d("root/.l2s", 0o700)          # PROOT_L2S_DIR: hard-link backing files (kept with /root on upgrade)
@@ -1150,8 +1264,12 @@ def write_archive(entries, out, args, *, layered=False):
         for p in sorted(entries, key=sort_key):
             e = entries[p]
             ti = tarfile.TarInfo(p)
-            ti.uid = ti.gid = 0
-            ti.uname = ti.gname = "root"
+            uid = 0 if e.uid is None else e.uid
+            gid = 0 if e.gid is None else e.gid
+            ti.uid = uid
+            ti.gid = gid
+            ti.uname = "root" if uid == 0 else ""
+            ti.gname = "root" if gid == 0 else ""
             ti.mtime = args.epoch
             ti.mode = e.mode
             counts[e.kind] += 1
@@ -1188,7 +1306,7 @@ def write_archive(entries, out, args, *, layered=False):
         "uncompressedBytes": file_bytes,
         "counts": counts,
         "origins": {o: sum(1 for e in entries.values() if e.origin == o)
-                    for o in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "overlay", "implicit")},
+                    for o in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "plugin", "overlay", "implicit")},
     }
 
 
@@ -1262,7 +1380,7 @@ def entry_statistics(entries):
                    for kind in ("dir", "file", "symlink")},
         "uncompressedBytes": sum(e.size() for e in entries.values() if e.kind == "file"),
         "origins": {origin: sum(e.origin == origin for e in entries.values())
-                    for origin in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "overlay", "implicit")},
+                    for origin in ("ubuntu", "deb", "python", "node", "dsh", "pnpm", "bridge", "plugin", "overlay", "implicit")},
     }
 
 
@@ -1270,7 +1388,7 @@ def base_cache_identity(entries, args, sources):
     tree = hashlib.sha256()
     for path in sorted(entries, key=lambda p: p.split("/")):
         entry = entries[path]
-        row = [path, entry.kind, entry.mode,
+        row = [path, entry.kind, entry.mode, entry.uid, entry.gid,
                entry.link if entry.kind == "symlink" else None,
                hashlib.sha256(entry.read()).hexdigest() if entry.kind == "file" else None]
         tree.update((json.dumps(row, separators=(",", ":")) + "\n").encode())
@@ -1366,15 +1484,15 @@ def layer_descriptor(stats):
 
 def cmd_assemble(args):
     abi = args.abi
-    layered = args.base_out is not None or args.engine_out is not None
+    layered = getattr(args, "base_out", None) is not None or getattr(args, "engine_out", None) is not None
     if layered:
-        if args.out or not (args.base_out and args.engine_out and args.base_cache):
+        if getattr(args, "out", None) or not (args.base_out and args.engine_out and args.base_cache):
             raise SystemExit("use --base-out, --engine-out and --base-cache together, without --out")
         for kind, out in (("base", args.base_out), ("engine", args.engine_out)):
             expected = "%s-%s.tar.%s" % (kind, abi, args.compress)
             if os.path.basename(out) != expected:
                 raise SystemExit("layer output must use basename " + expected)
-    elif not args.out or args.base_cache:
+    elif not getattr(args, "out", None) or getattr(args, "base_cache", None):
         raise SystemExit("use --out for a single archive, or the paired layer outputs with --base-cache")
     machine = ABI[abi]["machine"]
     entries = {}
@@ -1393,7 +1511,7 @@ def cmd_assemble(args):
             return stream_digest(source)[0]
     sources = {"ubuntu": digest(args.base), "debs": [digest(p) for p in args.deb or []],
                "python": digest(args.python) if args.python else None}
-    upgrade = upgrade_descriptor(abi, runtime_info["ubuntuVersion"], sources["ubuntu"],
+    upgrade = upgrade_descriptor(abi, runtime_info.get("ubuntuVersion", ""), sources["ubuntu"],
                                  sources["debs"], sources["python"])
     runtime_info["upgrade"] = upgrade
     report["upgrade"] = upgrade
@@ -1409,20 +1527,21 @@ def cmd_assemble(args):
                 drop("ubuntu-docs-caches", p, m.size)
                 continue
             if m.isdir():
-                entries[p] = Entry("dir", m.mode, origin="ubuntu")
+                entries[p] = Entry("dir", m.mode, origin="ubuntu", uid=m.uid, gid=m.gid)
             elif m.isreg():
-                entries[p] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="ubuntu")
+                entries[p] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="ubuntu",
+                                   uid=m.uid, gid=m.gid)
             elif m.issym():
-                entries[p] = Entry("symlink", 0o777, link=m.linkname, origin="ubuntu")
+                entries[p] = Entry("symlink", 0o777, link=m.linkname, origin="ubuntu", uid=m.uid, gid=m.gid)
             elif m.islnk():
-                hardlinks.append((p, norm_member(m.linkname), m.mode))
+                hardlinks.append((p, norm_member(m.linkname), m.mode, m.uid, m.gid))
             else:
                 drop("device-or-fifo", p, 0)
-    for p, target, mode in hardlinks:  # hard links become independent copies
+    for p, target, mode, uid, gid in hardlinks:  # hard links become independent copies
         src = entries.get(target)
         if src is None or src.kind != "file":
             raise SystemExit("hard link %s -> %s has no regular-file target" % (p, target))
-        entries[p] = Entry("file", mode, data=src.data, origin="ubuntu")
+        entries[p] = Entry("file", mode, data=src.data, origin="ubuntu", uid=uid, gid=gid)
         report["convertedHardlinks"].append("%s -> %s" % (p, target))
 
     # 1b. extra Architecture: all packages (e.g. tzdata), registered in the dpkg database
@@ -1442,16 +1561,17 @@ def cmd_assemble(args):
                     drop("deb-docs", p, m.size)
                     continue
                 if m.isdir():
-                    entries.setdefault(p, Entry("dir", m.mode, origin="deb"))
+                    entries.setdefault(p, Entry("dir", m.mode, origin="deb", uid=m.uid, gid=m.gid))
                 elif m.isreg():
-                    entries[p] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="deb")
+                    entries[p] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="deb",
+                                       uid=m.uid, gid=m.gid)
                 elif m.issym():
-                    entries[p] = Entry("symlink", 0o777, link=m.linkname, origin="deb")
+                    entries[p] = Entry("symlink", 0o777, link=m.linkname, origin="deb", uid=m.uid, gid=m.gid)
                 elif m.islnk():  # hard link -> independent copy (target precedes it in the tar)
                     src = entries.get(norm_member(m.linkname))
                     if src is None or src.kind != "file":
                         raise SystemExit("hard link %s -> %s without target in %s" % (m.name, m.linkname, deb))
-                    entries[p] = Entry("file", m.mode, data=src.data, origin="deb")
+                    entries[p] = Entry("file", m.mode, data=src.data, origin="deb", uid=m.uid, gid=m.gid)
                     report["convertedHardlinks"].append("%s -> %s" % (p, norm_member(m.linkname)))
                 else:
                     raise SystemExit("unsupported member %s in %s" % (m.name, deb))
@@ -1503,14 +1623,17 @@ def cmd_assemble(args):
                     continue
                 dest = "opt/python/" + rel
                 if m.isdir():
-                    entries[dest] = Entry("dir", m.mode, origin="python")
+                    entries[dest] = Entry("dir", m.mode, origin="python", uid=m.uid, gid=m.gid)
                 elif m.isreg():
-                    entries[dest] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="python")
+                    entries[dest] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="python",
+                                          uid=m.uid, gid=m.gid)
                 elif m.issym():
-                    entries[dest] = Entry("symlink", 0o777, link=m.linkname, origin="python")
+                    entries[dest] = Entry("symlink", 0o777, link=m.linkname, origin="python",
+                                          uid=m.uid, gid=m.gid)
                 elif m.islnk():
                     src = entries.get("opt/python/" + norm_member(m.linkname)[len("python/"):])
-                    entries[dest] = Entry("file", m.mode, data=src.data, origin="python")
+                    entries[dest] = Entry("file", m.mode, data=src.data, origin="python",
+                                          uid=m.uid, gid=m.gid)
         entries["opt/python"] = Entry("dir", 0o755, origin="python")
 
     # 2. Node.js
@@ -1528,11 +1651,12 @@ def cmd_assemble(args):
                 continue
             dest = "opt/node/" + rel
             if m.isdir():
-                entries[dest] = Entry("dir", m.mode, origin="node")
+                entries[dest] = Entry("dir", m.mode, origin="node", uid=m.uid, gid=m.gid)
             elif m.isreg():
-                entries[dest] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="node")
+                entries[dest] = Entry("file", m.mode, data=t.extractfile(m).read(), origin="node",
+                                      uid=m.uid, gid=m.gid)
             elif m.issym():
-                entries[dest] = Entry("symlink", 0o777, link=m.linkname, origin="node")
+                entries[dest] = Entry("symlink", 0o777, link=m.linkname, origin="node", uid=m.uid, gid=m.gid)
             elif m.islnk():
                 raise SystemExit("unexpected hard link in node tarball: " + m.name)
     entries["opt"] = Entry("dir", 0o755, origin="node")
@@ -1549,7 +1673,8 @@ def cmd_assemble(args):
             rel_dir = os.path.relpath(dirpath, src)
             rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
             dest_dir = dest_root + ("/" + rel_dir if rel_dir else "")
-            entries[dest_dir] = Entry("dir", 0o755, origin=origin)
+            dir_st = os.lstat(dirpath)
+            entries[dest_dir] = Entry("dir", 0o755, origin=origin, uid=dir_st.st_uid, gid=dir_st.st_gid)
             for name in list(dirnames):
                 full = os.path.join(dirpath, name)
                 if os.path.islink(full):  # symlinked dirs are recorded as symlinks, not walked
@@ -1563,7 +1688,9 @@ def cmd_assemble(args):
                     target = os.readlink(full)
                     if os.path.isabs(target):
                         target = os.path.relpath(target, os.path.dirname(full))
-                    entries[dest] = Entry("symlink", 0o777, link=target, origin=origin)
+                    link_st = os.lstat(full)
+                    entries[dest] = Entry("symlink", 0o777, link=target, origin=origin,
+                                          uid=link_st.st_uid, gid=link_st.st_gid)
                     continue
                 st = os.lstat(full)
                 if not stat.S_ISREG(st.st_mode):
@@ -1585,7 +1712,7 @@ def cmd_assemble(args):
                     except (ValueError, UnicodeDecodeError):
                         pass
                 mode = 0o755 if st.st_mode & 0o111 else 0o644
-                entries[dest] = Entry("file", mode, path=full, origin=origin)
+                entries[dest] = Entry("file", mode, path=full, origin=origin, uid=st.st_uid, gid=st.st_gid)
 
     add_tree(args.dsh_prefix, "opt/dsh", "dsh", dsh_drop_reason)
     if args.pnpm_prefix:
@@ -1593,10 +1720,16 @@ def cmd_assemble(args):
                  "pnpm", pnpm_drop_reason)
     if args.bridge:
         add_tree(args.bridge, DSH_GO_BRIDGE.lstrip("/"), "bridge", lambda rel, abi, prune: None)
+    if args.plugin:
+        add_plugin_files(entries, args.plugin, DSH_SU_PLUGIN.lstrip("/"))
 
     # 4. dsh-app overlay (wins over everything above)
+    plugin_destinations = []
+    if args.plugin:
+        plugin_destinations.append((DSH_SU_PLUGIN, args.plugin))
     for p, e in overlay_entries(runtime_info, with_python=bool(args.python), with_pnpm=bool(args.pnpm_prefix),
-                                with_bridge=bool(args.bridge)).items():
+                                with_bridge=bool(args.bridge),
+                                with_plugins=plugin_rows(plugin_destinations)).items():
         entries[p] = e
 
     # 5. ELF audit + arch/libc pruning; Termux-style fixes for node-pty helpers
@@ -1694,6 +1827,24 @@ def cmd_assemble(args):
             e.mode = (e.mode & 0o1777) | 0o700
         elif e.kind == "file":
             e.mode = (e.mode & 0o777) | 0o600
+
+    # 6b. Numeric identity: entries without a source uid/gid (generated dpkg state,
+    # overlay rows, implicit parents) resolve to root 0/0 here; the resolved count
+    # goes into the report so a missing source identity is visible, never silent.
+    resolved_identity = 0
+    for e in entries.values():
+        if e.uid is None or e.gid is None:
+            if e.uid is None:
+                e.uid = 0
+            if e.gid is None:
+                e.gid = 0
+            resolved_identity += 1
+    distinct_identity = {}
+    for e in entries.values():
+        key = "%d:%d" % (e.uid, e.gid)
+        distinct_identity[key] = distinct_identity.get(key, 0) + 1
+    report["identity"] = {"resolvedToRoot": resolved_identity,
+                          "distinctUidGid": dict(sorted(distinct_identity.items()))}
 
     # 7. The same normalized tree feeds either the legacy archive or both layers.
     if layered:
@@ -1845,10 +1996,13 @@ def cmd_manifest(args):
         **({} if layered else {"tarSha256": report["tarSha256"]}),
         "uncompressedBytes": report["uncompressedBytes"],
         "entries": report["counts"],
+        "identity": report["identity"],
         "archiveNotes": "GNU tar; names relative (no ./); only dirs, regular files and symlinks; "
                         "hard links already converted to copies; every symlink is relative and stays "
-                        "inside the rootfs; no member lies under a symlink; setuid/setgid cleared; "
-                        "uid/gid 0; sorted parent-before-child",
+                        "inside the rootfs; no member lies under a symlink; setuid/setgid cleared "
+                        "(dirs keep the sticky bit); numeric uid/gid preserved per member as built "
+                        "(0 = root; identity.resolvedToRoot counts members generated without a source "
+                        "identity); uname/gname root only for uid/gid 0; sorted parent-before-child",
         "dshVersion": v["dshVersion"],
         "nodeVersion": v["nodeVersion"],
         "pnpmVersion": v["pnpmVersion"],
@@ -1856,6 +2010,7 @@ def cmd_manifest(args):
         "prootVersion": v["prootVersion"],
         "dshPatches": v.get("dshPatches", []),
         "dshGoBridge": {"version": v["dshGoBridge"], "path": DSH_GO_BRIDGE} if v.get("dshGoBridge") else None,
+        "dshSuPlugin": v.get("dshSuPlugin"),
         "tallocVersion": v["tallocVersion"],
         "androidShmemVersion": v["androidShmemVersion"],
         "npmRegistry": "https://registry.npmmirror.com",
@@ -1954,7 +2109,16 @@ def main():
     p.add_argument("--deb", action="append", help="extra .deb to unpack and register (no maintainer scripts)")
     p.add_argument("--python", help="python-build-standalone install_only tarball -> /opt/python")
     p.add_argument("--bridge", help="dsh-go-bridge package dir -> " + DSH_GO_BRIDGE + " (+ overlay row)")
+    p.add_argument("--plugin", help="dsh-su plugin package dir -> " + DSH_SU_PLUGIN + " (+ overlay row)")
     p.set_defaults(fn=cmd_assemble)
+
+    p = sub.add_parser("plugin-input")
+    p.add_argument("source", help="bundled plugin package dir")
+    p.set_defaults(fn=cmd_plugin_input)
+
+    p = sub.add_parser("plugin-report")
+    p.add_argument("source", help="bundled plugin package dir")
+    p.set_defaults(fn=cmd_plugin_report)
 
     p = sub.add_parser("manifest")
     p.add_argument("--abi", required=True)

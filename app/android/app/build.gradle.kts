@@ -47,6 +47,8 @@ val runtimeOut = rootProject.file("../../runtime/out")
 // libtawcroot.so for the opt-in tawcroot launch method (runtime/tawcroot/build.py; missing = unavailable).
 val tawcrootOut = rootProject.file("../../runtime/out-tawcroot")
 
+val rootRuntime = (project.findProperty("dsh.rootRuntime") as? String) == "true"
+
 // versionCode is the build minute, same encoding as tooling/build_number.py:
 // (year - 2026) * 10^8 + MMDDhhmm at UTC+8. tooling/build-apk.sh passes it as
 // --build-number; this covers builds that skip the script (flutter run, the
@@ -71,10 +73,15 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    buildFeatures {
+        buildConfig = true
+        aidl = true
+    }
+
     defaultConfig {
-        applicationId = "io.github.ccch1mneyyy.dsh_app"
+        applicationId = if (rootRuntime) "io.github.rakanrkk.dsh_su" else "io.github.ccch1mneyyy.dsh_app"
         if (sideBuild) applicationIdSuffix = sideSuffix
-        manifestPlaceholders["appLabel"] = if (sideBuild) "DSH Go 测试" else "DSH Go"
+        buildConfigField("String", "APPLICATION_ID", "\"$applicationId\"")
         // java.nio.file (symlinks while unpacking the rootfs) needs API 26.
         minSdk = 26
         // Target 28 like Termux, so the API 29+ exec restriction on app-private
@@ -82,6 +89,9 @@ android {
         targetSdk = 28
         versionCode = flutter.versionCode.takeIf { it > 1 } ?: buildMinuteVersionCode()
         versionName = flutter.versionName
+        buildConfigField("boolean", "ROOT_RUNTIME", rootRuntime.toString())
+        manifestPlaceholders["dshAppLabel"] = if (rootRuntime) "DSH SU" else "DSH Go"
+        if (sideBuild && !rootRuntime) manifestPlaceholders["dshAppLabel"] = "DSH Go 测试"
     }
 
     flavorDimensions += "abi"
@@ -107,6 +117,9 @@ android {
         getByName("x64") {
             assets.srcDir(File(runtimeOut, "x86_64/assets"))
             jniLibs.srcDir(File(runtimeOut, "x86_64/jniLibs"))
+        }
+        if (rootRuntime) {
+            maybeCreate("x64Release").manifest.srcFile("src/rootX64Release/AndroidManifest.xml")
         }
     }
 
@@ -197,6 +210,9 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // Android stubs do not implement JSONObject in local JVM upgrade tests.
     testImplementation("org.json:json:20240303")
+    implementation("com.github.topjohnwu.libsu:core:6.0.0") // Apache-2.0: root shell + RootService Binder IPC
+    implementation("com.github.topjohnwu.libsu:io:6.0.0")
+    implementation("com.github.topjohnwu.libsu:service:6.0.0")
 
     // .tar.xz support for the rootfs bundle.
     implementation("org.tukaani:xz:1.10")

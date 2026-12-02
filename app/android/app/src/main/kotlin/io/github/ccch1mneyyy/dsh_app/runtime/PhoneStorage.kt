@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import com.topjohnwu.superuser.Shell
+import com.topjohnwu.superuser.io.SuFile
 
 /**
  * Optional access to the phone's shared storage from the Linux environment.
@@ -45,21 +47,36 @@ object PhoneStorage {
         return listOf("${hostRoot()}:$GUEST_PATH", "/storage")
     }
 
-    /** `/root/手机存储` → `/sdcard` inside the rootfs, present only while the mode is on. */
-    fun syncShortcut(rootfs: java.io.File, enabled: Boolean) {
+    /** Android-path membership for calls that already received a host path from resolveGuest. */
+    internal fun isSharedHostPath(path: String): Boolean {
+        val root = hostRoot()
+        return path == root || path.startsWith("$root/") ||
+            path == "/storage/emulated/0" || path.startsWith("/storage/emulated/0/")
+    }
+
+    /** The App can use the shared path either through its grant or a live Root shell. */
+    internal fun canUseRoot(context: Context, shell: Shell): Boolean {
+        if (isGranted(context)) return true
+        if (!shell.isRoot) return false
+        val root = SuFile(hostRoot()).apply { setShell(shell) }
+        return root.isDirectory && root.canRead()
+    }
+
+    /** `/root/手机存储` → `/sdcard` inside the rootfs, present only while the mode is on.
+     * False when the state could not be enforced (a root-owned home, for instance). */
+    fun syncShortcut(rootfs: java.io.File, enabled: Boolean): Boolean {
         // l10n:keep guest filesystem path
         val link = java.io.File(rootfs, "root/手机存储")
-        try {
+        return try {
             val info = android.system.Os.lstat(link.path)
             if (!enabled && android.system.OsConstants.S_ISLNK(info.st_mode) &&
                 android.system.Os.readlink(link.path) == GUEST_PATH) {
                 link.delete()
             }
-            return
+            true
         } catch (_: Exception) {
-            // absent
+            if (enabled) runCatching { android.system.Os.symlink(GUEST_PATH, link.path) }.isSuccess else true
         }
-        if (enabled) runCatching { android.system.Os.symlink(GUEST_PATH, link.path) }
     }
 
     /** Opens the system "All files access" page for this app (Android 11+). */

@@ -589,6 +589,7 @@ class PhoneStatus {
     this.statusRevision,
     this.statusRevisionPresent = false,
     this.error,
+    this.rootRuntime = false,
     this.enabled = false,
     this.bridgeListening = false,
     this.a11y = const PhoneA11yStatus(),
@@ -608,7 +609,8 @@ class PhoneStatus {
 
   /// The native module isn't there (or failed to answer): "未就绪".
   const PhoneStatus.notReady([this.error])
-    : ready = false,
+    : rootRuntime = false,
+      ready = false,
       statusRevision = null,
       statusRevisionPresent = false,
       enabled = false,
@@ -628,6 +630,7 @@ class PhoneStatus {
       taskInterruption = const PhoneTaskInterruption();
 
   factory PhoneStatus.fromMap(Map<Object?, Object?> m) => PhoneStatus(
+    rootRuntime: _flag(m['rootRuntime']),
     statusRevision: m['statusRevision'] is int && (m['statusRevision'] as int) > 0
         ? m['statusRevision'] as int : null,
     statusRevisionPresent: m.containsKey('statusRevision'),
@@ -658,6 +661,9 @@ class PhoneStatus {
 
   /// Why it didn't, when it said.
   final String? error;
+
+  /// Whether this APK was built with root runtime support.
+  final bool rootRuntime;
 
   /// The master switch 「手机操控」.
   final bool enabled;
@@ -690,6 +696,7 @@ class PhoneStatus {
     error: identical(error, _keepError) ? this.error : error as String?,
     statusRevision: statusRevision,
     statusRevisionPresent: statusRevisionPresent,
+    rootRuntime: rootRuntime,
     enabled: enabled ?? this.enabled,
     bridgeListening: bridgeListening,
     a11y: a11y,

@@ -14,9 +14,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../l10n/l10n.dart';
+import '../runtime/runtime_bridge.dart';
+import '../runtime/runtime_state.dart';
 import 'android_features.dart' show operatingSystemProvider;
 import 'artifacts.dart';
 import 'connection_state.dart';
+import 'hosts_state.dart';
 import 'image_snapshots.dart';
 
 /// Largest file fetched from a remote Host for open / share / save.
@@ -24,6 +27,7 @@ const maxRemoteArtifactBytes = 300 * 1024 * 1024;
 
 /// Largest remote image fetched just to draw a thumbnail.
 const maxThumbnailBytes = 8 * 1024 * 1024;
+const _rootRuntimeBuild = bool.fromEnvironment('DSH_ROOT_RUNTIME');
 
 /// Why an artifact action could not run (beyond Host and platform errors).
 class ArtifactError implements Exception {
@@ -70,6 +74,8 @@ class ArtifactFiles {
   ArtifactFiles({
     required this.connection,
     required this.channel,
+    this.selectedHost,
+    this.rootRuntime = false,
     Future<void> Function(ShareParams params)? share,
     Future<Directory> Function()? cacheRoot,
     ImageSnapshots? snapshots,
@@ -80,6 +86,8 @@ class ArtifactFiles {
        _operatingSystem = operatingSystem ?? Platform.operatingSystem;
 
   final HostConnection? connection;
+  final HostRef? selectedHost;
+  final bool rootRuntime;
   final FilesChannel channel;
   final ImageSnapshots snapshots;
   final Future<void> Function(ShareParams params) _share;
@@ -90,22 +98,33 @@ class ArtifactFiles {
     await SharePlus.instance.share(params);
   }
 
-  bool get isLocal => connection?.isLocal ?? false;
+  bool get isLocal => selectedHost?.isLocal ?? connection?.isLocal ?? false;
 
-  /// Whether open / share / save can get at the file at all.
+  bool get _connectionMatchesSelection {
+    final conn = connection;
+    final host = selectedHost;
+    if (conn == null || host == null) return conn != null;
+    if (host.kind == HostKind.local) return conn.isLocal && conn.kind == HostKind.local;
+    return !conn.isLocal && conn.kind == host.kind && conn.hostId == host.id;
+  }
+
+  /// Whether open / share / save can get at the selected Host's file.
   bool get canFetch {
     final conn = connection;
-    return conn != null && (conn.isLocal || conn.client.canReadFileBytes);
+    if (conn == null) return isLocal;
+    if (!_connectionMatchesSelection) return false;
+    return conn.isLocal || conn.client.canReadFileBytes;
   }
 
   /// Whether the Host can turn Office files into PDFs for a preview.
-  bool get canConvertOffice => connection?.client.supportsEndpoint('officeToPdf/render') ?? false;
+  bool get canConvertOffice =>
+      _connectionMatchesSelection && (connection?.client.supportsEndpoint('officeToPdf/render') ?? false);
 
   /// A PDF of an Office file, converted by the Host (as the official Web
   /// client previews them) and kept in the cache until the file changes.
   Future<File> officePdf(String sessionId, Artifact artifact) async {
     final conn = connection;
-    if (conn == null) throw const ArtifactError('offline');
+    if (conn == null || !_connectionMatchesSelection) throw const ArtifactError('offline');
     if (!canConvertOffice) throw const ArtifactError('unsupported');
     final client = conn.client;
     final stat = await client.statFile(sessionId, artifact.path);
@@ -137,6 +156,12 @@ class ArtifactFiles {
     }
   }
 
+  Future<File> _resolveNative(String path) async {
+    final host = await channel.resolveGuest(path);
+    if (host == null) throw const ArtifactError('missing');
+    return File(host);
+  }
+
   /// An Android file holding [artifact]; [onProgress] gets 0–1 (null while
   /// the size is unknown) during a download. [asked]: a path something other
   /// than the person named (a web preview's page asked for it), read only if
@@ -153,7 +178,7 @@ class ArtifactFiles {
       return _materializeCurrent(sessionId, artifact, onProgress: onProgress, maxBytes: maxBytes, asked: asked);
     }
     final conn = connection;
-    if (conn == null) throw const ArtifactError('offline');
+    if (conn == null || !_connectionMatchesSelection) throw const ArtifactError('offline');
     final limit = maxBytes < 20 * 1024 * 1024 ? maxBytes : 20 * 1024 * 1024;
     return snapshots.get(
       host: imageSnapshotHost(conn),
@@ -203,11 +228,18 @@ class ArtifactFiles {
     bool asked = false,
   }) async {
     final conn = connection;
-    if (conn == null) throw const ArtifactError('offline');
+    if (conn == null) {
+      if (rootRuntime && isLocal) return _resolveNative(artifact.path);
+      throw const ArtifactError('offline');
+    }
+    if (!_connectionMatchesSelection) throw const ArtifactError('offline');
     // This prefix selects a transport, not authority. The existing Session
     // file service still resolves the path and checks its workspace grant.
     final sessionCopy = conn.isLocal && _operatingSystem == 'ohos' && artifact.path.startsWith('/workspaces/');
     if (conn.isLocal && !sessionCopy) {
+      if (rootRuntime) {
+        return _materializeRootLocal(conn, sessionId, artifact, onProgress: onProgress, maxBytes: maxBytes);
+      }
       if (asked) {
         // The service's answer is the grant; the bytes are then read directly.
         final stat = await conn.client.statFile(sessionId, artifact.path);
@@ -220,50 +252,89 @@ class ArtifactFiles {
     final client = conn.client;
     if (!client.canReadFileBytes) throw const ArtifactError('unsupported');
     final stat = await client.statFile(sessionId, artifact.path);
-    if (stat.bytes != null && stat.bytes! > maxBytes) throw const ArtifactError('workspace-file/too-large');
-    final root = await _cacheRoot();
     final key = _fnv('${conn.hostId ?? conn.label}\n$sessionId\n${artifact.path}');
-    final dir = Directory('${root.path}/artifacts/$key');
-    final target = File('${dir.path}/${_safeName(artifact.name)}');
-    final marker = File('${dir.path}/.version');
-    if (target.existsSync() && marker.existsSync() && marker.readAsStringSync() == stat.version) {
-      if (await target.length() > maxBytes) throw const ArtifactError('workspace-file/too-large');
-      return target;
-    }
-    await dir.create(recursive: true);
-    // A thumbnail and its preview can download together. Each owns its
-    // temporary directory, including cleanup after a failed read.
-    final staging = await dir.createTemp('.part-');
-    final part = File('${staging.path}/${_safeName(artifact.name)}');
-    var received = 0;
-    try {
-      final sink = await part.open(mode: FileMode.write);
+    return _downloadToCache(
+      client: client,
+      sessionId: sessionId,
+      path: artifact.path,
+      artifact: artifact,
+      stat: stat,
+      cacheKey: key,
+      maxBytes: maxBytes,
+      cacheRoot: _cacheRoot,
+      onProgress: onProgress,
+      flush: sessionCopy,
+    );
+  }
+
+  Future<File> _materializeRootLocal(
+    HostConnection conn,
+    String sessionId,
+    Artifact artifact, {
+    void Function(double? progress)? onProgress,
+    required int maxBytes,
+  }) async {
+    DshFileStat? stat;
+    (Object, StackTrace)? statFailure;
+    if (conn.client.canReadFileBytes) {
       try {
-        await client.readFile(
-          sessionId,
-          artifact.path,
-          maxBytes: maxBytes,
-          onChunk: (chunk) async {
-            received += chunk.length;
-            if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
-            await sink.writeFrom(chunk);
-          },
-          onProgress: onProgress == null
-              ? null
-              : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
-        );
-        if (sessionCopy) await sink.flush();
-      } finally {
-        await sink.close();
+        stat = await conn.client.statFile(sessionId, artifact.path);
+      } catch (error, stack) {
+        statFailure = (error, stack);
       }
-      // Publish the file and its version without an await between them, so
-      // another completed download cannot pair this version with its bytes.
-      part.renameSync(target.path);
-      marker.writeAsStringSync(stat.version);
-      return target;
-    } finally {
-      await staging.delete(recursive: true);
     }
+    final cacheVersion = stat != null && stat.absolutePath.isNotEmpty && stat.version.isNotEmpty;
+    final root = cacheVersion ? await _cacheRoot() : null;
+    final nativeKey = cacheVersion
+        ? _fnv('local\n${conn.hostId ?? 'local'}\n$sessionId\n${stat.absolutePath}\n${stat.version}')
+        : null;
+    final nativeDir = nativeKey == null ? null : Directory('${root!.path}/artifacts/$nativeKey');
+    final nativeTarget = nativeDir == null ? null : File('${nativeDir.path}/${_safeName(artifact.name)}');
+    if (nativeTarget?.existsSync() == true) return nativeTarget!;
+
+    final host = await channel.resolveGuest(artifact.path);
+    if (host != null) {
+      final resolved = File(host);
+      if (!cacheVersion || !_isManagedRootArtifact(resolved, root!)) return resolved;
+
+      Directory? staging;
+      try {
+        await nativeDir!.create(recursive: true);
+        staging = await nativeDir.createTemp('.part-');
+        final staged = File('${staging.path}/${_safeName(artifact.name)}');
+        if (nativeTarget!.existsSync()) return nativeTarget;
+        await resolved.rename(staged.path);
+        staged.renameSync(nativeTarget.path);
+        return nativeTarget;
+      } finally {
+        if (staging != null && await staging.exists()) await staging.delete(recursive: true);
+        if (await resolved.exists()) await resolved.delete();
+      }
+    }
+
+    if (stat == null) {
+      if (statFailure case final failure?) {
+        final (error, stack) = failure;
+        if (error is DshRemoteException || error is DshHttpException) {
+          Error.throwWithStackTrace(error, stack);
+        }
+      }
+      throw const ArtifactError('missing');
+    }
+    final sourcePath = stat.absolutePath.isEmpty ? artifact.path : stat.absolutePath;
+    final key = _fnv('local-api\n${conn.hostId ?? 'local'}\n$sessionId\n$sourcePath');
+    return _downloadToCache(
+      client: conn.client,
+      sessionId: sessionId,
+      path: artifact.path,
+      artifact: artifact,
+      stat: stat,
+      cacheKey: key,
+      maxBytes: maxBytes,
+      cacheRoot: _cacheRoot,
+      onProgress: onProgress,
+      requireVersion: true,
+    );
   }
 
   Future<T> _fileAction<T>(
@@ -330,7 +401,7 @@ class ArtifactFiles {
       return null;
     }
     final conn = connection;
-    if (conn == null) return null;
+    if (conn == null || !_connectionMatchesSelection) return null;
     if (!conn.isLocal && turn == null) {
       final stat = await conn.client.statFile(sessionId, artifact.path);
       if ((stat.bytes ?? maxThumbnailBytes + 1) > maxThumbnailBytes) {
@@ -341,6 +412,70 @@ class ArtifactFiles {
     if (await file.length() > maxThumbnailBytes) return null;
     return FileImage(file);
   }
+}
+
+Future<File> _downloadToCache({
+  required DshClient client,
+  required String sessionId,
+  required String path,
+  required Artifact artifact,
+  required DshFileStat stat,
+  required String cacheKey,
+  required int maxBytes,
+  required Future<Directory> Function() cacheRoot,
+  required void Function(double? progress)? onProgress,
+  bool requireVersion = false,
+  bool flush = false,
+}) async {
+  if (stat.bytes != null && stat.bytes! > maxBytes) throw const ArtifactError('workspace-file/too-large');
+  final root = await cacheRoot();
+  final dir = Directory('${root.path}/artifacts/$cacheKey');
+  final target = File('${dir.path}/${_safeName(artifact.name)}');
+  final marker = File('${dir.path}/.version');
+  if ((!requireVersion || stat.version.isNotEmpty) &&
+      target.existsSync() &&
+      marker.existsSync() &&
+      marker.readAsStringSync() == stat.version) {
+    if (await target.length() > maxBytes) throw const ArtifactError('workspace-file/too-large');
+    return target;
+  }
+  await dir.create(recursive: true);
+  final staging = await dir.createTemp('.part-');
+  final part = File('${staging.path}/${_safeName(artifact.name)}');
+  var received = 0;
+  try {
+    final sink = await part.open(mode: FileMode.write);
+    try {
+      await client.readFile(
+        sessionId,
+        path,
+        maxBytes: maxBytes,
+        onChunk: (chunk) async {
+          received += chunk.length;
+          if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
+          await sink.writeFrom(chunk);
+        },
+        onProgress: onProgress == null
+            ? null
+            : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
+      );
+      if (flush) await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    part.renameSync(target.path);
+    marker.writeAsStringSync(stat.version);
+    return target;
+  } finally {
+    await staging.delete(recursive: true);
+  }
+}
+
+bool _isManagedRootArtifact(File file, Directory cacheRoot) {
+  final name = file.uri.pathSegments.last;
+  return file.parent.absolute.path == Directory('${cacheRoot.path}/artifacts').absolute.path &&
+      name.startsWith('guest-artifact-') &&
+      name.endsWith('.tmp');
 }
 
 String _safeName(String name) {
@@ -381,14 +516,26 @@ String _fnv(String text) {
 /// Host names are editable; only the selected transport and stable id own history.
 String imageSnapshotHost(HostConnection connection) => '${connection.kind.name}:${connection.hostId ?? ''}';
 
-final artifactFilesProvider = Provider<ArtifactFiles>(
-  (ref) => ArtifactFiles(
+final artifactFilesProvider = Provider<ArtifactFiles>((ref) {
+  final host = ref.watch(activeHostProvider);
+  bool? runtimeMode;
+  if (_rootRuntimeBuild && host.isLocal) {
+    final runtime = ref.watch(localRuntimeProvider);
+    // Build mode decides until a real runtime reports its mode; a loaded
+    // "not installed" status is still not a normal-mode report.
+    if (runtime.loaded && runtime.status.phase != RuntimePhase.notInstalled) {
+      runtimeMode = runtime.status.rootRuntime;
+    }
+  }
+  return ArtifactFiles(
     connection: ref.watch(activeConnectionProvider).value,
     channel: ref.watch(filesChannelProvider),
     snapshots: ref.watch(imageSnapshotsProvider),
     operatingSystem: ref.watch(operatingSystemProvider),
-  ),
-);
+    selectedHost: host,
+    rootRuntime: runtimeMode ?? _rootRuntimeBuild,
+  );
+});
 
 /// Chat thumbnails share the same immutable file as the turn's inline image.
 final turnArtifactThumbnailProvider = FutureProvider.autoDispose.family<ImageProvider?, (String, String, int)>((

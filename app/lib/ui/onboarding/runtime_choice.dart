@@ -37,12 +37,21 @@ enum RuntimeOption { local, remote, tavern }
 /// ```
 ///
 /// The figures come from the device and the bundled manifest
-/// ([localFootprintProvider]). The suggested card starts chosen until the
-/// person picks one. A build without the native runtime
-/// ([LocalRuntimeState.available]) greys 本机 out and goes on with 远程主机.
+/// ([localFootprintProvider]). Root builds default to this phone. Otherwise
+/// the suggested card starts chosen until the person picks one. A build
+/// without the native runtime ([LocalRuntimeState.available]) greys 本机 out
+/// and goes on with 远程主机.
 class RuntimeChoiceView extends ConsumerStatefulWidget {
-  const RuntimeChoiceView({super.key, required this.onLocal, required this.onRemote, this.onTavern, this.leading});
+  const RuntimeChoiceView({
+    super.key,
+    required this.onLocal,
+    required this.onRemote,
+    this.onTavern,
+    this.leading,
+    this.rootRuntime = false,
+  });
 
+  final bool rootRuntime;
   final VoidCallback onLocal;
   final VoidCallback onRemote;
 
@@ -66,7 +75,12 @@ class _RuntimeChoiceViewState extends ConsumerState<RuntimeChoiceView> {
     final footprint = ref.watch(localFootprintProvider).value;
     final light = ref.watch(performanceDefaultsProvider).recommendRemote;
     final available = ref.watch(localRuntimeProvider.select((s) => s.available));
-    final suggested = !available || light || footprint?.suggestRemote == true
+    final recommendsRemote = light || footprint?.suggestRemote == true;
+    final suggested = !available
+        ? RuntimeOption.remote
+        : widget.rootRuntime
+        ? RuntimeOption.local
+        : recommendsRemote
         ? RuntimeOption.remote
         : RuntimeOption.local;
     final selected = _picked == RuntimeOption.tavern
@@ -115,7 +129,7 @@ class _RuntimeChoiceViewState extends ConsumerState<RuntimeChoiceView> {
           icon: AppIcons.computer,
           title: l10n.commonRemoteHost,
           detail: light ? l10n.performanceRemoteHint : l10n.localEnvRemoteDetail,
-          recommended: available && suggested == RuntimeOption.remote,
+          recommended: available && recommendsRemote,
           selected: selected == RuntimeOption.remote,
           onTap: () => setState(() => _picked = RuntimeOption.remote),
         ),

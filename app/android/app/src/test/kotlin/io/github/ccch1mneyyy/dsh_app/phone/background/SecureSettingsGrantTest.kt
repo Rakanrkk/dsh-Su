@@ -1,5 +1,6 @@
 package io.github.ccch1mneyyy.dsh_app.phone.background
 
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
 import io.github.ccch1mneyyy.dsh_app.R
 import org.junit.Assert.*
 import org.junit.Test
@@ -12,6 +13,16 @@ class SecureSettingsGrantTest {
         assertEquals(SecureSettingsGrant.SHIZUKU, SecureSettingsGrant.path(false, sui.copy(granted = true), noAdb))
         assertEquals(SecureSettingsGrant.SETUP,
             SecureSettingsGrant.path(false, ShizukuStatus.fromFacts(false, true, false, true), noAdb))
+    }
+
+    @Test fun aLiveRootConnectionIsTheGrantPathButSelectionAloneIsNot() {
+        val none = ShizukuStatus(installed = false, running = false, granted = false)
+        val noAdb = AdbStatus(wirelessDebugging = false, paired = false, connected = false)
+        assertEquals(SecureSettingsGrant.ROOT, SecureSettingsGrant.path(false, none, noAdb, rootConnected = true))
+        assertEquals(SecureSettingsGrant.ROOT,
+            SecureSettingsGrant.privilegedPath(false, none, noAdb, rootSelected = false, rootConnected = true))
+        assertEquals(SecureSettingsGrant.SETUP,
+            SecureSettingsGrant.privilegedPath(false, none, noAdb, rootSelected = true, rootConnected = false))
     }
 
     @Test fun prefersAnAuthorizedChannelWithoutAnotherPrompt() {
@@ -59,5 +70,10 @@ class SecureSettingsGrantTest {
     @Test fun cancelledSelectionRetainsItsExistingReason() {
         assertEquals(R.string.background_selection_cancelled,
             SecureSettingsGrant.failureReason(false, SecureSettingsGrant.Attempt.CANCELLED))
+    }
+
+    @Test fun appPackageMatchesBuildIdentity() {
+        assertEquals(if (BuildConfig.ROOT_RUNTIME) "io.github.rakanrkk.dsh_su" else "io.github.ccch1mneyyy.dsh_app", Proto.APP_PACKAGE)
+        assertNotNull(Proto.APP_PACKAGE)
     }
 }

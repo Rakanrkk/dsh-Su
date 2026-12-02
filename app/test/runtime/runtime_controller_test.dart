@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dsh_app/runtime/runtime_bridge.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
+import 'package:dsh_app/state/engine_control.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,11 @@ class _Bridge extends RuntimeBridge {
   final initialStatus = Completer<RuntimeStatus>();
   final initialLogs = Completer<RuntimeLogSnapshot>();
   final statusResults = <Completer<RuntimeStatus>>[];
+  Object? startError;
+  Object? stopError;
+  Object? reopenError;
+  var reopens = 0;
+  var starts = 0;
 
   @override
   Stream<RuntimeEvent> get events => stream.stream;
@@ -25,9 +31,10 @@ class _Bridge extends RuntimeBridge {
   @override
   Future<RuntimeLogSnapshot> logSnapshot({int lines = 300}) => initialLogs.future;
 
-  Object? startError;
-  Object? reopenError;
-  var reopens = 0;
+  @override
+  Future<void> stop() async {
+    if (stopError case final error?) throw error;
+  }
 
   @override
   Future<void> start({
@@ -36,6 +43,7 @@ class _Bridge extends RuntimeBridge {
     EngineMode? mode,
     bool visualReplies = true,
   }) async {
+    starts++;
     if (startError case final error?) throw error;
   }
 
@@ -216,4 +224,17 @@ void main() {
     await flush();
     expect(container.read(localRuntimeProvider).loaded, isTrue);
   });
+
+  test('an unconfirmed root cleanup prevents the next start', () async {
+    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
+    await flush();
+    bridge.stopError = StateError('runtime stop or root cleanup is unconfirmed');
+
+    await expectLater(
+      EngineControl.restart(container),
+      throwsA(isA<StateError>().having((error) => error.message, 'message', contains('root cleanup is unconfirmed'))),
+    );
+    expect(bridge.starts, 0);
+  });
+
 }

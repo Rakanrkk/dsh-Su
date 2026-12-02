@@ -16,15 +16,48 @@ abstract final class EngineControl {
   /// An incomplete stop leaves the engine stopping; no new start is requested.
   /// [mode] null keeps the current mode (a restart in safe mode stays in safe mode).
   /// Returns false when the stop did not finish, so no start was requested.
-  static Future<bool> restart(ProviderContainer container, {EngineMode? mode}) => _restart(container, mode: mode);
+  /// [isCurrent] and [cancelRequested] belong to a phone toggle: the start is
+  /// owned, and a host change stops that start instead of leaving it running.
+  static Future<bool> restart(
+    ProviderContainer container, {
+    EngineMode? mode,
+    bool Function()? isCurrent,
+    Future<void>? cancelRequested,
+    Duration stopTimeout = const Duration(seconds: 20),
+  }) => _restart(
+    container,
+    mode: mode,
+    isCurrent: isCurrent,
+    cancelRequested: cancelRequested,
+    stopTimeout: stopTimeout,
+  );
 
-  static Future<bool> _restart(ProviderContainer container, {EngineMode? mode}) async {
+  static Future<bool> _restart(
+    ProviderContainer container, {
+    EngineMode? mode,
+    bool Function()? isCurrent,
+    Future<void>? cancelRequested,
+    Duration stopTimeout = const Duration(seconds: 20),
+  }) async {
     final runtime = container.read(localRuntimeProvider.notifier);
     final phase = container.read(localRuntimeProvider).status.phase;
+    final cancellable = isCurrent != null || cancelRequested != null;
     if (phase == RuntimePhase.running || phase == RuntimePhase.starting || phase == RuntimePhase.stopping) {
-      if (!await _stopAndWait(container)) return false;
+      if (!await _stopAndWait(container, timeout: stopTimeout)) {
+        if (cancellable) throw TimeoutException('restart stop timed out', stopTimeout);
+        return false;
+      }
     }
-    if (mode == null) {
+    if (isCurrent != null && !isCurrent()) throw StateError('restart cancelled');
+    if (cancellable) {
+      await _startAndWait(
+        container,
+        () => mode == null ? runtime.startOwned() : runtime.startInOwned(mode),
+        isCurrent: isCurrent,
+        cancelRequested: cancelRequested,
+        stopOwnedStart: runtime.stopOwnedStart,
+      );
+    } else if (mode == null) {
       await runtime.start();
     } else {
       await runtime.startIn(mode);
@@ -109,7 +142,10 @@ abstract final class EngineControl {
     return changed;
   }
 
-  static Future<bool> _stopAndWait(ProviderContainer container) async {
+  static Future<bool> _stopAndWait(
+    ProviderContainer container, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
     bool stoppedNow() {
       final phase = container.read(localRuntimeProvider).status.phase;
       return !phase.isBusy && phase != RuntimePhase.running;
@@ -128,7 +164,55 @@ abstract final class EngineControl {
       }
       if (stoppedNow()) return true;
       // This bounds the UI wait, not native cleanup. Native recovery rechecks ownership.
-      return await stopped.future.timeout(const Duration(seconds: 20), onTimeout: () => false);
+      return await stopped.future.timeout(timeout, onTimeout: () => false);
+    } finally {
+      sub.close();
+    }
+  }
+
+  static Future<void> _startAndWait(
+    ProviderContainer container,
+    Future<int> Function() start, {
+    bool Function()? isCurrent,
+    Future<void>? cancelRequested,
+    required Future<void> Function(int ticket) stopOwnedStart,
+  }) async {
+    final ready = Completer<void>();
+    var starting = false;
+    void observe(RuntimePhase phase) {
+      if (phase == RuntimePhase.starting) starting = true;
+      if (phase == RuntimePhase.running) {
+        if (!ready.isCompleted) ready.complete();
+      } else if (starting &&
+          (phase == RuntimePhase.error || phase == RuntimePhase.installed || phase == RuntimePhase.notInstalled)) {
+        if (!ready.isCompleted) {
+          final error = container.read(localRuntimeProvider).status.error;
+          ready.completeError(StateError(error?.isNotEmpty == true ? error! : 'runtime stopped before becoming ready'));
+        }
+      }
+    }
+
+    final sub = container.listen<RuntimePhase>(
+      localRuntimeProvider.select((s) => s.status.phase),
+      (_, next) => observe(next),
+    );
+    final readyResult = ready.future.then<(bool, Object?, StackTrace?)>(
+      (_) => (false, null, null),
+      onError: (Object error, StackTrace stack) => (false, error, stack),
+    );
+    final cancelResult = cancelRequested?.then<(bool, Object?, StackTrace?)>((_) => (true, null, null));
+    final outcomeFuture = cancelResult == null ? readyResult : Future.any([readyResult, cancelResult]);
+    try {
+      if (isCurrent != null && !isCurrent()) throw StateError('restart cancelled');
+      final startTicket = await start();
+      observe(container.read(localRuntimeProvider).status.phase);
+      if (startTicket <= 0) throw StateError('runtime start returned no owner ticket');
+      final (wasCancelled, error, stack) = await outcomeFuture;
+      if (wasCancelled || (isCurrent != null && !isCurrent())) {
+        await stopOwnedStart(startTicket);
+        throw StateError('restart cancelled');
+      }
+      if (error != null) Error.throwWithStackTrace(error, stack!);
     } finally {
       sub.close();
     }

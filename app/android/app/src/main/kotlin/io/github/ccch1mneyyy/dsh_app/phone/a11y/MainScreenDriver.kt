@@ -81,6 +81,12 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     private val lifted: PhoneUnlocks get() = PhoneRegistry.unlocks()
     private val clock get() = service.clock
     private val actuator = Actuator(service, overlay)
+    private fun rootGesture(action: (RootMainActuator) -> RootMainActuator.Result): RootMainActuator.Result? {
+        val input = PhoneRegistry.rootMainInput ?: return null
+        return action(RootMainActuator(input) { durationMs, body ->
+            actuator.withInjectionGuard(durationMs) { body() }
+        })
+    }
     private val localOcr = MlKitLocalOcr.get(service.applicationContext)
     private val shooter = ScreenShooter(service, overlay, localOcr)
     private var actionDeadline = 0L
@@ -1195,8 +1201,18 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
                 val screen = cap.screen
                 beforeRuntimeDispatch(cap, current)
                 val before = clock.count
+                val bounds = Box(screen.left, screen.top + screen.height / 5, screen.right, screen.bottom - screen.height / 6)
+                val rootResult = Actuator.scrollPlan(bounds, screen, a.direction)?.let { plan ->
+                    rootGesture { it.swipe(plan.sx, plan.sy, plan.ex, plan.ey) }
+                }
+                if (rootResult is RootMainActuator.Result.Rejected) {
+                    return ActionResult(false, rootResult.reason, observeQuiet())
+                }
+                if (rootResult == RootMainActuator.Result.Accepted) {
+                    return after(before, snap, gen, "已提交${dirWord}滑动屏幕。", scrolled = true, beforeDispatch = current)
+                }
                 val out = actuator.scroll(null, 0, a.direction == PhoneAction.Direction.LEFT || a.direction == PhoneAction.Direction.RIGHT,
-                    Box(screen.left, screen.top + screen.height / 5, screen.right, screen.bottom - screen.height / 6), screen, a.direction) {
+                    bounds, screen, a.direction) {
                     !cancelled(gen) && allowed() && actionSourcesAllowed(sources)
                 }
                 // l10n:keep agent screen result
@@ -1217,12 +1233,20 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
             refuseHalted { allowed() && actionSourcesAllowed(sources) }?.let { return it }
             val dispatchObservation = beforeRuntimeDispatch(r.cap)
             val before = clock.count
-            val out = actuator.scroll(r.node, r.el.scroll, r.el.horizontal, r.el.bounds, r.cap.screen, a.direction) {
-                !cancelled(gen) && allowed() && actionSourcesAllowed(sources)
+            val rootResult = Actuator.scrollPlan(r.el.bounds, r.cap.screen, a.direction)?.let { plan ->
+                rootGesture { it.swipe(plan.sx, plan.sy, plan.ex, plan.ey) }
             }
-            // l10n:keep agent screen result
-            if (!out.accepted) return after(before, r.snap, gen,
-                "系统未确认${dirWord}滚动完成，无法确认是否到底；可能已有部分效果，不要直接重试。", scrolled = true, ok = false, beforeDispatch = dispatchObservation)
+            if (rootResult is RootMainActuator.Result.Rejected) {
+                return ActionResult(false, rootResult.reason, observeQuiet())
+            }
+            if (rootResult != RootMainActuator.Result.Accepted) {
+                val out = actuator.scroll(r.node, r.el.scroll, r.el.horizontal, r.el.bounds, r.cap.screen, a.direction) {
+                    !cancelled(gen) && allowed() && actionSourcesAllowed(sources)
+                }
+                // l10n:keep agent screen result
+                if (!out.accepted) return after(before, r.snap, gen,
+                    "系统未确认${dirWord}滚动完成，无法确认是否到底；可能已有部分效果，不要直接重试。", scrolled = true, ok = false, beforeDispatch = dispatchObservation)
+            }
             // l10n:keep agent screen result
             return after(before, r.snap, gen, "已提交${dirWord}滚动${if (r.el.kind == ElementKind.LIST) "列表 [${r.el.id}]" else ""}。", scrolled = true, beforeDispatch = dispatchObservation)
         } finally { r.cap.recycle() }
@@ -1231,8 +1255,14 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
     private fun key(a: PhoneAction.Key, gen: Long): ActionResult {
         beforeRuntimeDispatch()?.let { return it }
         val before = clock.count
-        // l10n:keep agent screen result
-        if (!actuator.global(a.key)) return ActionResult(false, "系统没有执行这个按键。")
+        when (val rootResult = RootMainActuator(PhoneRegistry.rootMainInput).key(a.key)) {
+            is RootMainActuator.Result.Rejected -> return ActionResult(false, rootResult.reason)
+            RootMainActuator.Result.Accepted -> Unit
+            RootMainActuator.Result.Unavailable -> if (!actuator.global(a.key)) {
+                // l10n:keep agent screen result
+                return ActionResult(false, "系统没有执行这个按键。")
+            }
+        }
         val what = when (a.key) {
             // l10n:keep agent screen result
             PhoneAction.GlobalKey.BACK -> "已提交返回键操作。"
@@ -1321,8 +1351,18 @@ internal class MainScreenDriver(private val service: PhoneA11yService, private v
         val start: (() -> Boolean) -> Boolean = { send ->
             actuator.coordinateStart({ published() && abortGen == gen && !overlay.editing && coordinateEpochCurrent(snap) && visual.isCurrent(dispatchScope, transitions) }, admission, send)
         }
+        val rootResult = when (a.gesture) {
+            PhoneAction.CoordinateGesture.TAP -> rootGesture { it.tapXY(point.first, point.second, long = false) }
+            PhoneAction.CoordinateGesture.LONG -> rootGesture { it.tapXY(point.first, point.second, long = true) }
+            PhoneAction.CoordinateGesture.SWIPE -> rootGesture {
+                it.swipe(point.first, point.second, end!!.first, end.second)
+            }
+        }
+        if (rootResult is RootMainActuator.Result.Rejected) {
+            return ActionResult(false, rootResult.reason, observeQuiet())
+        }
         // l10n:keep agent screen result
-        val accepted = when (a.gesture) {
+        val accepted = if (rootResult == RootMainActuator.Result.Accepted) true else when (a.gesture) {
             PhoneAction.CoordinateGesture.TAP -> actuator.tap(point.first, point.second, start = start)
             PhoneAction.CoordinateGesture.LONG -> actuator.tap(point.first, point.second, true, start)
             PhoneAction.CoordinateGesture.SWIPE -> actuator.swipe(point.first, point.second, end!!.first, end.second, a.durationMs, start)

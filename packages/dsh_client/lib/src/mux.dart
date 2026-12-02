@@ -381,7 +381,11 @@ class DshMux {
       _attempt = 0;
       _everConnected = true;
       _pendingRequests.clear();
-      final generation = MuxGeneration(++_generationCounter, event.clientId, event.home);
+      final generation = MuxGeneration(
+        ++_generationCounter,
+        event.clientId,
+        event.home,
+      );
       _generation = generation;
       _setState(DshConnectionState.connected);
       for (final waiter in _readyWaiters) {

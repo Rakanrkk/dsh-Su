@@ -8,6 +8,7 @@
 // from callers.
 package io.github.ccch1mneyyy.dsh_app.phone.background
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.ActivityOptions
@@ -221,6 +222,19 @@ class PrivilegedDisplayCore internal constructor(
                     grantSecureSettings(request.getInt(Proto.USER))
                 }
                 response.putBoolean(Proto.OK, true)
+                return response
+            }
+            if (op == Proto.OP_GRANT_SELF) {
+                val failed = lock.withLock { grantSelf(request.getInt(Proto.USER)) }
+                if (failed.isNotEmpty()) response.putStringArrayList(Proto.FAILED_PERMISSIONS, failed)
+                response.putBoolean(Proto.OK, true)
+                return response
+            }
+            if (op == Proto.OP_MAIN_INPUT || op == Proto.OP_MAIN_LAUNCH) {
+                lock.withLock {
+                    if (op == Proto.OP_MAIN_INPUT) mainInput(request, response) else mainLaunch(request, response)
+                }
+                if (!response.containsKey(Proto.ERROR)) response.putBoolean(Proto.OK, true)
                 return response
             }
             lock.withLock {
@@ -2023,36 +2037,36 @@ class PrivilegedDisplayCore internal constructor(
         sendMotion(MotionEvent.ACTION_UP, x, y, down)
     }
 
-    private fun injectSwipe(sx: Int, sy: Int, ex: Int, ey: Int, duration: Int) {
+    private fun injectSwipe(sx: Int, sy: Int, ex: Int, ey: Int, duration: Int, displayId: Int? = null) {
         val down = SystemClock.uptimeMillis()
-        sendMotion(MotionEvent.ACTION_DOWN, sx, sy, down)
+        sendMotion(MotionEvent.ACTION_DOWN, sx, sy, down, displayId = displayId)
         val steps = SwipeGeometry.steps(duration)
         for (step in 1..steps) {
             sleepChecked((duration / steps).toLong())
             val mx = SwipeGeometry.coordinate(sx, ex, step, steps)
             val my = SwipeGeometry.coordinate(sy, ey, step, steps)
-            if (step < steps) sendMotion(MotionEvent.ACTION_MOVE, mx, my, down)
+            if (step < steps) sendMotion(MotionEvent.ACTION_MOVE, mx, my, down, displayId = displayId)
         }
-        sendMotion(MotionEvent.ACTION_UP, ex, ey, down)
+        sendMotion(MotionEvent.ACTION_UP, ex, ey, down, displayId = displayId)
     }
 
-    private fun sendMotion(action: Int, x: Int, y: Int, downTime: Long, waitForFinish: Boolean = true) {
+    private fun sendMotion(action: Int, x: Int, y: Int, downTime: Long, waitForFinish: Boolean = true, displayId: Int? = null) {
         val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x.toFloat(), y.toFloat(), 0)
         event.source = InputDevice.SOURCE_TOUCHSCREEN
-        try { inject(event, waitForFinish) } finally { event.recycle() }
+        try { inject(event, waitForFinish, displayId) } finally { event.recycle() }
     }
 
-    private fun injectKey(src: KeyEvent) {
+    private fun injectKey(src: KeyEvent, displayId: Int? = null) {
         val event = KeyEvent(src.downTime, src.eventTime, src.action, src.keyCode, 0, src.metaState,
             KeyCharacterMap.VIRTUAL_KEYBOARD, src.scanCode, src.flags, InputDevice.SOURCE_KEYBOARD)
-        inject(event)
+        inject(event, displayId = displayId)
     }
 
     // Runs in the shell-uid privileged process (Shizuku UserService or app_process),
     // which the app hidden-API policy that lint models doesn't apply to.
     @SuppressLint("BlockedPrivateApi")
-    private fun inject(event: InputEvent, waitForFinish: Boolean = true) {
-        val id = display?.display?.displayId ?: throw Fault("displayMissing")
+    private fun inject(event: InputEvent, waitForFinish: Boolean = true, displayId: Int? = null) {
+        val id = displayId ?: display?.display?.displayId ?: throw Fault("displayMissing")
         // WAIT_FOR_FINISH can time out after the event was delivered. A false result is
         // not proof of rejection: never replay the same event with another mode.
         val accepted = try {
@@ -2086,15 +2100,130 @@ class PrivilegedDisplayCore internal constructor(
      * IPackageManager up to Android 10, IPermissionManager from 11 (Android 15 added a device id
      * before the user). Fixed permission, fixed package.
      */
+    /** Explicit display-0 input. It does not create, own, or read a virtual display. */
+    private fun mainInput(request: Bundle, response: Bundle) {
+        if (Build.VERSION.SDK_INT < BackgroundPolicy.MIN_SDK) throw Fault("unsupportedAndroid")
+        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        when (request.getString(Proto.MAIN_ACTION)) {
+            "tapXY" -> {
+                val x = request.getInt(Proto.X, -1)
+                val y = request.getInt(Proto.Y, -1)
+                if (x < 0 || y < 0) throw Fault("invalidArguments")
+                val down = SystemClock.uptimeMillis()
+                sendMotion(MotionEvent.ACTION_DOWN, x, y, down, displayId = Display.DEFAULT_DISPLAY)
+                sleepChecked(if (request.getBoolean(Proto.LONG)) 650 else 60)
+                sendMotion(MotionEvent.ACTION_UP, x, y, down, displayId = Display.DEFAULT_DISPLAY)
+            }
+            "key" -> {
+                val key = request.getString(Proto.KEY).orEmpty()
+                val code = KEYS[key] ?: throw Fault("invalidArguments")
+                val now = SystemClock.uptimeMillis()
+                injectKey(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0), displayId = Display.DEFAULT_DISPLAY)
+                sleepChecked(4)
+                injectKey(KeyEvent(SystemClock.uptimeMillis(), now, KeyEvent.ACTION_UP, code, 0),
+                    displayId = Display.DEFAULT_DISPLAY)
+            }
+            "swipe" -> {
+                val sx = request.getInt(Proto.SX, Int.MIN_VALUE)
+                val sy = request.getInt(Proto.SY, Int.MIN_VALUE)
+                val ex = request.getInt(Proto.EX, Int.MIN_VALUE)
+                val ey = request.getInt(Proto.EY, Int.MIN_VALUE)
+                if (sx < 0 || sy < 0 || ex < 0 || ey < 0) throw Fault("invalidArguments")
+                injectSwipe(sx, sy, ex, ey, 400, displayId = Display.DEFAULT_DISPLAY)
+            }
+            else -> throw Fault("invalidArguments")
+        }
+        response.putInt(Proto.DISPLAY_ID, Display.DEFAULT_DISPLAY)
+    }
+
+    /** Explicit display-0 launch; it neither checks app foreground nor creates a virtual display. */
+    private fun mainLaunch(request: Bundle, response: Bundle) {
+        if (Build.VERSION.SDK_INT < BackgroundPolicy.MIN_SDK) throw Fault("unsupportedAndroid")
+        val pkg = request.getString(Proto.PKG).orEmpty()
+        if (!PACKAGE.matches(pkg)) throw Fault("invalidArguments")
+        val intent = privileged.packageManager.getLaunchIntentForPackage(pkg) ?: throw Fault("notLaunchable")
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val options = ActivityOptions.makeBasic().apply { launchDisplayId = Display.DEFAULT_DISPLAY }
+        var pending: PendingIntent? = null
+        try {
+            pending = PendingIntent.getActivity(
+                privileged, Display.DEFAULT_DISPLAY, intent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            pending.send(privileged, 0, null, null, null, null, options.toBundle())
+        } catch (_: SecurityException) { throw Fault("launchDenied") }
+        catch (_: PendingIntent.CanceledException) { throw Fault("launchCancelled") }
+        finally { pending?.let { runCatching { it.cancel() } } }
+        response.putInt(Proto.DISPLAY_ID, Display.DEFAULT_DISPLAY)
+    }
+
     @SuppressLint("PrivateApi")
     private fun grantSecureSettings(userId: Int) {
+        grantRuntimePermission(SecureSettingsGrant.PERMISSION, userId)
+    }
+
+    private fun grantSelf(userId: Int): ArrayList<String> {
+        val failed = ArrayList<String>()
+        for (permission in selfPermissions(Build.VERSION.SDK_INT)) {
+            try {
+                when (permission) {
+                    Manifest.permission.SYSTEM_ALERT_WINDOW,
+                    Manifest.permission.MANAGE_EXTERNAL_STORAGE,
+                    Manifest.permission.REQUEST_INSTALL_PACKAGES ->
+                        setSpecialAppOp(permission, userId)
+                    else -> grantRuntimePermission(permission, userId)
+                }
+            } catch (e: InvocationTargetException) {
+                val target = e.targetException
+                if (isExpectedPermissionRejection(target)) failed.add(permission) else throw target
+            } catch (_: SecurityException) {
+                failed.add(permission)
+            }
+        }
+        try {
+            setDeviceIdleWhitelist()
+        } catch (_: SecurityException) {
+            failed.add(SELF_GRANT_DEVICE_IDLE_WHITELIST)
+        }
+        return failed
+    }
+
+    /** System dialogs cannot be raised from this shell-uid process: `cmd appops` is the backend. */
+    private fun setSpecialAppOp(permission: String, userId: Int) {
+        val op = when (permission) {
+            Manifest.permission.SYSTEM_ALERT_WINDOW -> "android:system_alert_window"
+            Manifest.permission.MANAGE_EXTERNAL_STORAGE -> "android:manage_external_storage"
+            Manifest.permission.REQUEST_INSTALL_PACKAGES -> "android:request_install_packages"
+            else -> throw SecurityException("unsupported special permission: $permission")
+        }
+        val process = ProcessBuilder(
+            "cmd", "appops", "set", "--user", userId.toString(), Proto.APP_PACKAGE, op, "allow",
+        ).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText().trim()
+        val exit = process.waitFor()
+        if (exit != 0) throw SecurityException("appops set $op failed: $output")
+    }
+
+    private fun setDeviceIdleWhitelist() {
+        val process = ProcessBuilder(
+            "cmd", "deviceidle", "whitelist", "+${Proto.APP_PACKAGE}",
+        ).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText().trim()
+        val exit = process.waitFor()
+        if (exit != 0) throw SecurityException("deviceidle whitelist failed: $output")
+    }
+
+    private fun isExpectedPermissionRejection(e: Throwable): Boolean =
+        e is SecurityException || e.message?.contains("not a changeable permission type", ignoreCase = true) == true
+
+    @SuppressLint("PrivateApi")
+    private fun grantRuntimePermission(permission: String, userId: Int) {
         val (service, type) = if (Build.VERSION.SDK_INT >= 30) "permissionmgr" to "android.permission.IPermissionManager"
             else "package" to "android.content.pm.IPackageManager"
         val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
             .invoke(null, service) as IBinder
         val manager = Class.forName("$type\$Stub").getMethod("asInterface", IBinder::class.java).invoke(null, binder)
         val grant = manager.javaClass.methods.first { it.name == "grantRuntimePermission" }
-        val permission = SecureSettingsGrant.PERMISSION
         val args = when {
             grant.parameterTypes.size == 3 -> arrayOf<Any>(Proto.APP_PACKAGE, permission, userId)
             // VirtualDeviceManager.PERSISTENT_DEVICE_ID_DEFAULT, or Context.DEVICE_ID_DEFAULT.
@@ -2130,6 +2259,7 @@ class PrivilegedDisplayCore internal constructor(
             "TRUSTED", "OWN_FOCUS", "STEAL_TOP_FOCUS_DISABLED")
         private val KEYS = mapOf(
             "back" to KeyEvent.KEYCODE_BACK, "home" to KeyEvent.KEYCODE_HOME,
+            "recents" to KeyEvent.KEYCODE_APP_SWITCH, "notifications" to KeyEvent.KEYCODE_NOTIFICATION,
             "enter" to KeyEvent.KEYCODE_ENTER, "delete" to KeyEvent.KEYCODE_DEL,
             "tab" to KeyEvent.KEYCODE_TAB, "escape" to KeyEvent.KEYCODE_ESCAPE,
             "up" to KeyEvent.KEYCODE_DPAD_UP, "down" to KeyEvent.KEYCODE_DPAD_DOWN,

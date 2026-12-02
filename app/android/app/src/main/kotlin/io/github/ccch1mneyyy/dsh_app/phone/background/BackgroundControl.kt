@@ -2,10 +2,13 @@ package io.github.ccch1mneyyy.dsh_app.phone.background
 
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.R
+import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.net.ConnectivityManager
@@ -13,6 +16,11 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.provider.Settings
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
+import io.github.ccch1mneyyy.dsh_app.runtime.PhoneStorage
+import io.github.ccch1mneyyy.dsh_app.phone.ActionResult
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneAction
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneScreen
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneAppIdentity
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.MlKitLocalOcr
@@ -39,6 +47,7 @@ class BackgroundControl private constructor(context: Context) {
     @Volatile var onStatusChanged: () -> Unit = {}
 
     private val keepGuard = Any()
+    private val selfGrantGuard = Any()
     private var transportUsers = 0
     internal class SelfCheckBorrow internal constructor(
         val channel: PrivilegedChannel,
@@ -644,23 +653,137 @@ class BackgroundControl private constructor(context: Context) {
         } catch (_: Exception) { evidence.result(if (mayStart()) "unavailable" else "cancelled") }
     }
 
+    // ---- root startup and explicit main-screen input -----------------------
+
+    /** Enables phone control in a root build: connect once, then the fixed WSS grant. */
+    fun autoGrantSecureSettingsWithRoot(mayStart: () -> Boolean): Map<String, Any?> {
+        if (secureSettingsGranted()) return mapOf("ok" to true)
+        if (root.status().connected) return grantRootSecureSettings()
+        val prepared = prepareRoot(mayStart)
+        return if (prepared["ok"] == true) grantRootSecureSettings() else prepared
+    }
+
+    /**
+     * Root builds' fixed self grants through the root backend: one `grantSelf` before the storage
+     * binds are planned. The RPC result is not the answer: every fixed permission is. Blocks.
+     */
+    fun autoGrantSelfPermissionsWithRoot(mayStart: () -> Boolean): Boolean {
+        return synchronized(selfGrantGuard) {
+            val stateComplete = selfPermissionsGranted()
+            if (!shouldAutoGrantRootSelf(BuildConfig.ROOT_RUNTIME, stateComplete)) return@synchronized stateComplete
+            if (root.status().connected || root.start(mayStart) != null) root.grantSelf()
+            selfPermissionsGranted()
+        }
+    }
+
+    /** Root startup preflight: the real root backend this call prepared, else null. */
+    fun prepareRootForStartup(mayStart: () -> Boolean): PrivilegedChannel? {
+        if (!BuildConfig.ROOT_RUNTIME) return null
+        return RootStartupPreparation.prepare(
+            mayStart = mayStart,
+            connect = root::start,
+            grantSelf = root::grantSelf,
+            alive = { it.alive() },
+            notificationsGranted = ::notificationsGranted,
+        )
+    }
+
+    internal fun prepareRootAccessForStartup(mayStart: () -> Boolean): RootAccessSnapshot? {
+        if (!BuildConfig.ROOT_RUNTIME) return null
+        val channel = prepareRootForStartup(mayStart) ?: return null
+        return appRootAccess(rootConnected = true)
+    }
+
+    internal fun currentRootAccess(): RootAccessSnapshot? =
+        if (!BuildConfig.ROOT_RUNTIME) null else appRootAccess(root.status().connected)
+
+    internal fun currentRootFailureCode(): String? =
+        if (root.status().connected) null else root.status().reasonCode
+
+    /** Fixed startup preflight for Flutter's explicit retry; the real readback decides success. */
+    fun ensureRootAccessForStartup(onDone: (code: String?, reason: String?, missing: List<String>) -> Unit) {
+        Thread({
+            val result = prepareRootAccessForStartup { true }
+            val failureCode = currentRootFailureCode()
+            val current = result ?: currentRootAccess()
+            when {
+                result == null && root.status().connected ->
+                    onDone("root_setup_failed", "missingRequirements", current?.missing ?: emptyList())
+                result == null -> onDone("root_unavailable", rootAccessFailureReason(failureCode), emptyList())
+                !result.configured -> onDone("root_setup_failed", "missingRequirements", result.missing)
+                else -> onDone(null, null, emptyList())
+            }
+        }, "dsh-root-access").start()
+    }
+
+    private fun appRootAccess(rootConnected: Boolean): RootAccessSnapshot {
+        val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return rootAccessSnapshot(
+            rootConnected = rootConnected,
+            notificationsGranted = notificationsGranted(),
+            permissionGranted = { permission -> app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED },
+            storageGranted = PhoneStorage.isGranted(app),
+            overlayGranted = Settings.canDrawOverlays(app),
+            canRequestPackageInstalls = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                app.packageManager.canRequestPackageInstalls(),
+            ignoresBatteryOptimizations = power.isIgnoringBatteryOptimizations(app.packageName),
+        )
+    }
+
+    /** POST_NOTIFICATIONS readback, the one hard startup gate on Android 13+. */
+    fun notificationsGranted(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    private fun selfPermissionsGranted(): Boolean {
+        val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return selfGrantStateComplete(
+            sdkInt = Build.VERSION.SDK_INT,
+            permissionsGranted = { permission ->
+                when (permission) {
+                    Manifest.permission.REQUEST_INSTALL_PACKAGES -> true
+                    Manifest.permission.MANAGE_EXTERNAL_STORAGE ->
+                        Environment.isExternalStorageManager()
+                    Manifest.permission.SYSTEM_ALERT_WINDOW -> Settings.canDrawOverlays(app)
+                    else -> app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+                }
+            },
+            canRequestPackageInstalls = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                app.packageManager.canRequestPackageInstalls(),
+            ignoresBatteryOptimizations = power.isIgnoringBatteryOptimizations(app.packageName),
+        )
+    }
+
+    /**
+     * A root build can drive the virtual display while mode stays off. Preparation runs only
+     * when that backend is not connected yet; a live root channel is reused as the task peer.
+     */
+    private fun rootDisplayFallback(mayStart: () -> Boolean): PrivilegedChannel? {
+        if (!BuildConfig.ROOT_RUNTIME || mode != "off") return null
+        if (shouldPrepareRootForBackground(mode, true, root.status().connected) &&
+            prepareRootForStartup(mayStart) == null) return null
+        return root.connect()?.takeIf { it.alive() }
+    }
+
     // ---- task lifecycle (called by the bridge/core) ------------------------
 
     /** Sessions calls this outside registry/Tasks/worker locks, before acquiring BG leases. */
     internal fun prepareForTask(owner: PhoneTasks.Owner, currentOwner: () -> Boolean): String? {
         if (!currentOwner()) return AppStrings.get(app, R.string.background_selection_cancelled)
-        if (mode == "off" || !androidOk()) return unavailableReason()
+        if (!androidOk()) return unavailableReason()
+        val rootPeer = rootDisplayFallback(currentOwner)
+        if (mode == "off" && rootPeer == null) return unavailableReason()
         synchronized(this) {
             // Reuse does not create a slot or replace a peer. Other WSS users must not revoke it.
             if (taskResource.find(owner) != null) return null
         }
-        if (keep.enabled && (channel?.backgroundLimit ?: 0) == 0) {
+        if (rootPeer == null && keep.enabled && (channel?.backgroundLimit ?: 0) == 0) {
             try { restoreKeptChannel()?.get() } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return AppStrings.get(app, R.string.background_selection_cancelled)
             } catch (_: Exception) { return AppStrings.get(app, R.string.background_not_ready) }
         }
-        if (activeChannel(currentOwner) == null || parallelism().effectiveLimit == 0) return unavailableReason()
+        if (rootPeer == null && (activeChannel(currentOwner) == null || parallelism().effectiveLimit == 0)) return unavailableReason()
         return null
     }
 
@@ -674,20 +797,24 @@ class BackgroundControl private constructor(context: Context) {
     fun existingReplayDriver(owner: PhoneTasks.Owner, app: PhoneAppIdentity,
                              currentOwner: () -> Boolean): BackgroundDisplay? {
         fun current() = owner.active && currentOwner() && !Thread.currentThread().isInterrupted
-        if (!current() || mode == "off" || !androidOk()) return null
+        if (!current() || !androidOk()) return null
+        // Read-only: a root display prepared while mode stays off is still this task's peer.
+        val rootPeer = if (mode == "off" && BuildConfig.ROOT_RUNTIME) root.connect()?.takeIf { it.alive() } else null
+        if (mode == "off" && rootPeer == null) return null
         val record = synchronized(this) {
             synchronized(keepGuard) {
                 if (selfCheckBorrow != null || interruptRequested || selectingResource ||
                     restoring?.isDone == false || selectionChange != null) return null
-                taskResource.find(owner)?.takeIf { channel === it.peer } ?: return null
+                taskResource.find(owner)?.takeIf { if (rootPeer != null) it.peer === rootPeer else channel === it.peer } ?: return null
             }
         }
         // mayUse consults the original Tasks owner; never call it under controller/keep locks.
         // The driver inspects its original peer/IO state without platform calls.
         if (!record.driver.existingReplayTarget(app) || !current()) return null
+        val samePeer = if (rootPeer != null) root.connect() === record.peer else true
         return synchronized(this) {
             synchronized(keepGuard) {
-                if (mode == "off" || channel !== record.peer || !taskResource.current(record) ||
+                if (!samePeer || (rootPeer == null && channel !== record.peer) || !taskResource.current(record) ||
                     selfCheckBorrow != null || interruptRequested || selectingResource ||
                     restoring?.isDone == false || selectionChange != null) null else record.driver
             }
@@ -698,7 +825,9 @@ class BackgroundControl private constructor(context: Context) {
     fun driverForTask(owner: PhoneTasks.Owner, currentOwner: () -> Boolean,
                       admitOwner: ((() -> Unit) -> Boolean)): BackgroundDisplay? {
         fun current() = currentOwner() && !Thread.currentThread().isInterrupted
-        if (mode == "off" || !androidOk()) return null
+        if (!androidOk()) return null
+        val rootPeer = if (mode == "off") rootDisplayFallback { current() } else null
+        if (mode == "off" && rootPeer == null) return null
         val selection = synchronized(this) {
             synchronized(keepGuard) {
                 if (selfCheckBorrow != null || interruptRequested || !current()) return null
@@ -710,11 +839,14 @@ class BackgroundControl private constructor(context: Context) {
         fun allowed() = current() && keep.selectionCurrent(selection)
         // Bootstrap before the lease was only preparation. Capture this invocation's actual peer;
         // no controller monitor is held while checking or establishing the authorized channel.
-        val peer = activeChannel(::allowed) ?: return null
+        // Root display while mode stays off uses the root starter, not the shared mode channel.
+        val peer = rootPeer ?: activeChannel(::allowed) ?: return null
         val ocr = MlKitLocalOcr.get(app) // First preference read stays outside resource monitors.
+        val rootStill = if (rootPeer != null) root.connect() === peer else false
         val acquired = synchronized(this) {
             synchronized(keepGuard) {
-                if (!allowed() || channel !== peer || selfCheckBorrow != null || interruptRequested ||
+                val peerStill = if (rootPeer != null) rootStill else channel === peer
+                if (!allowed() || !peerStill || selfCheckBorrow != null || interruptRequested ||
                     selectingResource || restoring?.isDone == false || selectionChange != null) return null
                 lateinit var record: BackgroundTaskSlot.TaskResource<BackgroundDisplay, PrivilegedChannel>
                 record = taskResource.acquire(owner, peer, peer.backgroundLimit, ::allowed) {
@@ -1170,6 +1302,66 @@ class BackgroundControl private constructor(context: Context) {
         }
     }
 
+    /** Launches an explicit display-0 target through the same connected Root process. */
+    fun mainLaunch(packageName: String): Boolean {
+        val ch = root.connect()?.takeIf { it.alive() } ?: return false
+        val response = runCatching {
+            ch.execute(Bundle().apply {
+                putString(Proto.OP, Proto.OP_MAIN_LAUNCH)
+                putString(Proto.PKG, packageName)
+            })
+        }.getOrNull() ?: return false
+        return response.getBoolean(Proto.OK)
+    }
+
+    /**
+     * Explicit Root actuator for an already-observed MAIN target; it never reads or selects
+     * a screen. Android 14+ is the same trusted-injection baseline as the virtual display.
+     */
+    fun mainInput(action: PhoneAction): ActionResult {
+        val command = mainInputCommand(action)
+            ?: return ActionResult(false, "主屏操作目标必须是 s 开头的屏幕；不支持这个动作或目标。")
+        val request = Bundle().apply { putString(Proto.OP, Proto.OP_MAIN_INPUT) }
+        when (command) {
+            is MainInputCommand.TapXY -> {
+                request.putString(Proto.MAIN_ACTION, "tapXY")
+                request.putInt(Proto.X, command.x)
+                request.putInt(Proto.Y, command.y)
+                if (command.long) request.putBoolean(Proto.LONG, true)
+            }
+            is MainInputCommand.Key -> {
+                request.putString(Proto.MAIN_ACTION, "key")
+                request.putString(Proto.KEY, command.key)
+            }
+        }
+        return executeMainInput(request)
+    }
+
+    /** Root-actuated MAIN swipe with already-resolved coordinates from the Driver. */
+    fun sendMainSwipe(sx: Int, sy: Int, ex: Int, ey: Int): ActionResult {
+        val request = Bundle().apply {
+            putString(Proto.OP, Proto.OP_MAIN_INPUT)
+            putString(Proto.MAIN_ACTION, "swipe")
+            putInt(Proto.SX, sx)
+            putInt(Proto.SY, sy)
+            putInt(Proto.EX, ex)
+            putInt(Proto.EY, ey)
+        }
+        return executeMainInput(request)
+    }
+
+    private fun executeMainInput(request: Bundle): ActionResult {
+        if (!androidOk()) return ActionResult(false, "当前 Android 版本不支持 Root 直接注入主屏；动作没有执行。")
+        val ch = root.connect()?.takeIf { it.alive() }
+            ?: return ActionResult(false, "Root 输入通道不可用；主屏动作没有执行，请重新读取屏幕后交给用户。")
+        val response = runCatching { ch.execute(request) }.getOrNull()
+            ?: return ActionResult(false, "Root 输入通道没有响应；主屏动作没有执行，请重新读取屏幕。")
+        val ok = response.getBoolean(Proto.OK)
+        val message = if (ok) "已在主屏执行"
+        else Reasons.of(response.getString(Proto.ERROR), response.getString(Proto.ERROR_DETAIL))
+        return ActionResult(ok, message)
+    }
+
     companion object {
         /** UserHandle.PER_USER_RANGE: a uid's user is uid / this. */
         private const val PER_USER_RANGE = 100_000
@@ -1179,5 +1371,28 @@ class BackgroundControl private constructor(context: Context) {
             instance ?: synchronized(this) {
                 instance ?: BackgroundControl(context).also { instance = it }
             }
+    }
+}
+
+/** Explicit BACKGROUND prepares the Root backend only when it is not currently connected. */
+internal fun shouldPrepareRootForBackground(mode: String, rootRuntime: Boolean, rootConnected: Boolean): Boolean =
+    mode == "off" && rootRuntime && !rootConnected
+
+internal sealed interface MainInputCommand {
+    data class TapXY(val x: Int, val y: Int, val long: Boolean = false) : MainInputCommand
+    data class Key(val key: String) : MainInputCommand
+}
+
+/** The target is carried by the existing screen id; a `b*` request never reaches the main display. */
+internal fun mainInputCommand(action: PhoneAction): MainInputCommand? {
+    val mainScreen = PhoneScreen.ofScreenId(action.screenId) == PhoneScreen.MAIN
+    return when (action) {
+        is PhoneAction.TapXY ->
+            if (mainScreen && action.gesture != PhoneAction.CoordinateGesture.SWIPE && action.x >= 0 && action.y >= 0)
+                MainInputCommand.TapXY(action.x, action.y, action.gesture == PhoneAction.CoordinateGesture.LONG)
+            else null
+        is PhoneAction.Key ->
+            if (mainScreen) MainInputCommand.Key(action.key.name.lowercase()) else null
+        else -> null
     }
 }

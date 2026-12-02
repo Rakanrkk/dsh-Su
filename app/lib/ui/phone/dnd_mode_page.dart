@@ -241,6 +241,7 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
     final bg = status.background;
     final hasSlotMetadata = _hasSlotMetadata(status);
     final previewTasks = _previewTasks(status);
+    final rootAutoReady = status.rootRuntime && bg.androidOk && bg.effectiveMode == PhonePrivilegedMode.off;
     final using = bg.effectiveMode;
     final waiting = using == PhonePrivilegedMode.root && bg.root.starting;
     final open = _open ?? (bg.effectiveReady ? PhonePrivilegedMode.off : using);
@@ -272,6 +273,12 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
     // What is in use and what is wrong: first, and never folded away.
     final head = <Widget>[
       if (!bg.androidOk) PhoneNote(tone: NoteTone.warn, text: l10n.phoneDndUnsupported, margin: _noteMargin),
+      if (rootAutoReady)
+        PhoneNote(
+          tone: NoteTone.info,
+          text: status.notifications ? l10n.phoneDndRootAutoReady : l10n.phoneDndRootAutoBlocked,
+          margin: _noteMargin,
+        ),
       if (using != PhonePrivilegedMode.off) ...[
         ListPageCard(
           children: [

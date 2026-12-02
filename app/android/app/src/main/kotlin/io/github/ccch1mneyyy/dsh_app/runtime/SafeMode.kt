@@ -282,8 +282,11 @@ object SafeMode {
         }
         val tool = File(bin, "dsh-app-plugins")
         writeAtomic(tool, PLUGINS_SCRIPT)
-        tool.setReadable(true, false)
-        tool.setExecutable(true, false)
+        // The repair tool is the safe profile's way out; if it cannot be made runnable,
+        // the briefing points at a tool that will not run — fail the preparation loudly.
+        if (!tool.setReadable(true, false) || !tool.setExecutable(true, false)) {
+            throw IOException("could not make ${tool.path} readable and executable")
+        }
     }
 
     fun renderBriefing(b: Briefing): String = buildString {
@@ -467,10 +470,14 @@ object SafeMode {
 
     fun guestFile(rootfs: File, guestPath: String): File = File(rootfs, guestPath.removePrefix("/"))
 
-    private fun readIfFile(rootfs: File, guestPath: String): String? = try {
-        readableFile(rootfs, guestPath)?.readText()
-    } catch (_: Exception) {
-        null
+    private fun readIfFile(rootfs: File, guestPath: String): String? {
+        val file = readableFile(rootfs, guestPath) ?: return null
+        // A file that exists but cannot be read is a real problem, not "not there".
+        return try {
+            file.readText()
+        } catch (e: Exception) {
+            throw IOException("could not read ${file.path}", e)
+        }
     }
 
     // Preflight precedes the safe launch's tawc materialization. Resolve bytes for reading;

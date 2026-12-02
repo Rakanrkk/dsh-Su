@@ -116,7 +116,10 @@ class RecordingNotifyChannel extends NotifyChannel {
   final List<String> cancelledGroups = [];
 
   @override
-  Future<void> show(NotifyPost post) async => shown.add(post);
+  Future<NotifyShowResult> show(NotifyPost post, {bool Function()? stillCurrent}) async {
+    shown.add(post);
+    return const NotifyShowResult.success();
+  }
 
   @override
   Future<void> cancelGroup(String group) async => cancelledGroups.add(group);

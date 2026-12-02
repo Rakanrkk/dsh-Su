@@ -3,8 +3,10 @@
 // See THIRD_PARTY_NOTICES.md.
 package io.github.ccch1mneyyy.dsh_app.phone.background
 
+import android.Manifest
 import android.os.Bundle
 import android.os.Parcel
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -45,6 +47,17 @@ object Proto {
     const val EXPECT_ROLE = "expectRole"
     const val EXPECT_LABEL = "expectLabel"
     const val EXPECT_VIEW_ID = "expectViewId"
+    /** tap/type only: the display and the application window the element was read from. */
+    const val EXPECT_DISPLAY = "expectDisplay"
+    const val EXPECT_WINDOW = "expectWindow"
+    /**
+     * A random, single-use observation ticket: minted by the core for each complete
+     * collection, echoed by every action. A mismatched or missing ticket fails before
+     * any injection. Absent from partial reads and secure screens.
+     */
+    const val OBS_TICKET = "obsTicket"
+    /** Every request carries the client's [REVISION]; the core rejects any other value. */
+    const val CLIENT_REV = "clientRev"
     const val TEXT = "text"
     const val SUBMIT = "submit"
 
@@ -56,6 +69,13 @@ object Proto {
     const val DETAIL = "detail"
     /** Private auxiliary tap only; integer 1 requests revalidation on its existing fresh tree. */
     const val LOCAL_DISMISS = "localDismiss"
+    /** Explicit display-0 input. Coordinates are screen pixels, never a caller-chosen display id. */
+    const val MAIN_ACTION = "mainAction"
+    const val SX = "sx"
+    const val SY = "sy"
+    const val EX = "ex"
+    const val EY = "ey"
+    const val KEY = "key"
 
     // ops
     const val OP_PREVIEW = "preview"
@@ -137,11 +157,14 @@ object Proto {
     const val OP_COLLECT_SYSTEM_IME = "collectSystemIme"
     const val IME_PID = "imePid"
     const val IME_REQUESTED_AT = "imeRequestedAt"
+    const val OP_GRANT_SELF = "grantSelf"
+    const val OP_MAIN_INPUT = "mainInput"
+    const val OP_MAIN_LAUNCH = "mainLaunch"
 
     /** 自动恢复无障碍: grants [APP_PACKAGE] WRITE_SECURE_SETTINGS in [USER]; nothing else is grantable. */
     const val OP_GRANT_SECURE_SETTINGS = "grantSecureSettings"
     const val USER = "user"
-    const val APP_PACKAGE = "io.github.ccch1mneyyy.dsh_app"
+    const val APP_PACKAGE = BuildConfig.APPLICATION_ID
 
     const val INJECT_OK = "injectOk"
     /** Gate only, with INJECT_OK false: the failing injection's [ERROR] code. Older cores omit it. */
@@ -152,6 +175,7 @@ object Proto {
     // response keys
     const val OK = "ok"
     const val ERROR = "error"
+    const val FAILED_PERMISSIONS = "failedPermissions"
     const val DISPLAY_ID = "displayId"
     const val UID = "uid"
     const val SECURE = "secure"
@@ -160,6 +184,12 @@ object Proto {
     const val POOR = "poorTree"
     const val PORTRAIT = "portrait"
     const val KEYBOARD_UP = "keyboardUp"
+    /**
+     * Present when the IME state could not be observed (no window scan happened): the
+     * receiver must show "键盘状态未知", never a silent "键盘收起". When absent,
+     * [KEYBOARD_UP] is a real observation from the same window scan the tree came from.
+     */
+    const val KEYBOARD_UNKNOWN = "keyboardUnknown"
     const val IMAGE_OMITTED = "imageOmitted"
     const val APP_LABEL = "appLabel"
     const val FG_PKG = "foregroundPkg"
@@ -170,6 +200,41 @@ object Proto {
     const val ACCEPTED = "accepted"
     const val READBACK = "readback"
     const val COUNT = "n"
+    /** Element count before the 120-line truncation, sent when the list was cut. */
+    const val TOTAL = "total"
+    /** The observed application window's accessibility id, for [EXPECT_WINDOW] round-trips. */
+    const val WINDOW = "window"
+    /**
+     * The observation was incomplete (tree read failed, or the 600-node scan budget or the
+     * 120-line limit cut it). With no elements at all this means "nothing is known": the
+     * receiver must drop its cached numbers instead of treating the screen as empty.
+     */
+    const val PARTIAL = "partial"
+    /**
+     * With [ERROR]: a write action reached the app or the input pipeline before failing, so
+     * its outcome is unknown — the receiver must drop its cached numbers and never replay it.
+     */
+    const val DISPATCHED = "dispatched"
+    /**
+     * With [COUNT]: the complete tree carried more elements than the display cap, so only
+     * the first 120 ids are listed ([TOTAL] holds the real count). Distinct from [PARTIAL]:
+     * the listed numbers are fully operable; the cap is display-only.
+     */
+    const val TRUNCATED = "truncated"
+    /**
+     * Reply to OP_RELEASE: true only when the request's owner matched the live task
+     * owner AND the display resources were released (or there was nothing to release
+     * for a stale caller). False means the release failed — the caller must surface
+     * a pending cleanup instead of assuming the display is gone.
+     */
+    const val RELEASED = "released"
+    /**
+     * With OP_LAUNCH/OP_CREATE: the IME-hide policy could not be applied, so the
+     * background display may pop a keyboard onto the main screen. The display stays
+     * owner-scoped and is cleaned up through the normal release path; the caller
+     * surfaces the note instead of silently assuming the keyboard stayed hidden.
+     */
+    const val IME_HIDE_FAILED = "imeHideFailed"
     // parallel element arrays (index i ↔ element id i+1)
     const val A_ROLE = "role"
     const val A_LABEL = "label"
@@ -195,6 +260,45 @@ object Proto {
     const val FLAG_FOCUSED = 1 shl 7
     /** Positive raw description check, emitted only from a complete single window without secrets. */
     const val FLAG_DISMISS_DESCRIPTION_SAFE = 1 shl 8
+}
+
+/** The fixed set grantSelf may request; the privileged side grants it to [Proto.APP_PACKAGE] only. */
+fun selfPermissions(sdkInt: Int): List<String> {
+    val permissions = mutableListOf(
+        SecureSettingsGrant.PERMISSION,
+        Manifest.permission.READ_EXTERNAL_STORAGE,
+        Manifest.permission.WRITE_EXTERNAL_STORAGE,
+        Manifest.permission.RECORD_AUDIO,
+        Manifest.permission.SYSTEM_ALERT_WINDOW,
+    )
+    if (sdkInt >= 26) permissions.add(Manifest.permission.REQUEST_INSTALL_PACKAGES)
+    if (sdkInt >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+    if (sdkInt >= 30) permissions.add(Manifest.permission.MANAGE_EXTERNAL_STORAGE)
+    return permissions
+}
+
+const val SELF_GRANT_DEVICE_IDLE_WHITELIST = "deviceidle:whitelist"
+
+fun shouldAutoGrantRootSelf(rootRuntime: Boolean, stateComplete: Boolean): Boolean =
+    rootRuntime && !stateComplete
+
+fun selfGrantTargets(sdkInt: Int): List<String> =
+    selfPermissions(sdkInt) + SELF_GRANT_DEVICE_IDLE_WHITELIST
+
+fun selfGrantStateComplete(
+    sdkInt: Int,
+    permissionsGranted: (String) -> Boolean,
+    canRequestPackageInstalls: Boolean,
+    ignoresBatteryOptimizations: Boolean,
+): Boolean =
+    selfPermissions(sdkInt).all(permissionsGranted) &&
+        (sdkInt < 26 || canRequestPackageInstalls) &&
+        (sdkInt < 23 || ignoresBatteryOptimizations)
+
+/** Only a complete fixed set counts; the response's [Proto.OK] alone can hide partial failures. */
+fun selfGrantComplete(ok: Boolean, failedPermissions: List<String>, permissions: List<String>): Boolean {
+    if (!ok) return false
+    return failedPermissions.none { it in permissions }
 }
 
 /** Stable reason codes → one short Chinese sentence for the model (after Phase's set). */
@@ -253,6 +357,8 @@ object Reasons {
         // l10n:keep privileged protocol
         "displayReleaseFailed" -> "未收到后台屏资源释放的完整回执"
         // l10n:keep privileged protocol
+        "releaseIdentityMismatch" -> "释放请求不属于当前任务（可能来自已结束的旧任务），未释放；如屏幕资源未回收请重新连接后重试"
+        // l10n:keep privileged protocol
         "displayMissing" -> "本次任务还没有后台屏，请先启动目标应用"
         // l10n:keep privileged protocol
         "displayTargetChanged" -> "后台屏前台任务不属于目标应用，未继续操作"
@@ -272,6 +378,14 @@ object Reasons {
         "frameNotReady" -> "画面尚未就绪；稍后仅重新读屏，不要重放刚才动作"
         // l10n:keep privileged protocol
         "staleSnapshot" -> "后台屏快照已过期，请重新观察后再操作"
+        // l10n:keep privileged protocol
+        "observationStale" -> "后台屏观测已失效（屏幕已变化或观测不完整），请重新观察后再操作；不要重复未确认的动作"
+        // l10n:keep privileged protocol
+        "incompleteTree" -> "后台屏控件树读取不完整，无法安全核对目标身份；请重新观察，本次未注入任何动作"
+        // l10n:keep privileged protocol
+        "identityInsufficient" -> "该目标缺少可核对的稳定身份（空文本且无 viewId），不能安全写入；请改选有文本或 viewId 的目标"
+        // l10n:keep privileged protocol
+        "revisionMismatch" -> "后台屏协议版本不匹配，请重启不打扰模式后再试"
         // l10n:keep privileged protocol
         "elementMissing" -> "该元素已不在后台屏当前界面上"
         // l10n:keep privileged protocol
@@ -298,6 +412,8 @@ object Reasons {
         "treeUnavailable" -> "未能读取后台屏控件树，请重新观察"
         // l10n:keep privileged protocol
         "locked" -> "设备已锁定，后台屏操作已停止"
+        // l10n:keep privileged protocol
+        "unsupportedAndroid" -> "当前 Android 版本不支持这个系统输入操作"
         // l10n:keep privileged protocol
         "invalidArguments" -> "后台屏动作参数无效"
         // l10n:keep privileged protocol

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -51,6 +52,8 @@ import 'phone_widgets.dart';
 import 'restricted_settings_guide.dart';
 import 'screen_text_sheet.dart';
 
+const _rootRuntimeBuild = bool.fromEnvironment('DSH_ROOT_RUNTIME');
+
 extension PhoneConfirmModeText on PhoneConfirmMode {
   String get label => switch (this) {
     PhoneConfirmMode.ask => appL10n.phoneConfirmAsk,
@@ -90,8 +93,9 @@ class PhoneControlScreen extends ConsumerStatefulWidget {
 class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
   late final AppLifecycleListener _lifecycle;
 
-  /// Sent to the accessibility settings and not back with it on yet.
   bool _awaitingA11y = false;
+  String? _rootAccessError;
+  bool _rootAccessBusy = false;
 
   /// Came back from there still off: point at the restricted-settings guide.
   bool _a11yAttemptFailed = false;
@@ -128,12 +132,14 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
     final read = ++_resumeRead;
     await _phone.refreshStatus();
     if (!mounted || read != _resumeRead) return;
-    if (!_awaitingA11y) return;
-    final on = ref.read(phoneProvider).status.a11y.enabled;
-    setState(() {
-      _awaitingA11y = false;
-      _a11yAttemptFailed = !on;
-    });
+    if (_awaitingA11y) {
+      final on = ref.read(phoneProvider).status.a11y.enabled;
+      setState(() {
+        _awaitingA11y = false;
+        _a11yAttemptFailed = !on;
+      });
+    }
+    if (_rootRuntimeBuild) setState(() {});
   }
 
   Future<void> _setLocalOcr(bool enabled) async {
@@ -280,6 +286,28 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
       await prefs.setBool(phoneBackgroundGuideSeenKey, true);
     } catch (_) {
       // The same guide remains available on this settings page.
+    }
+  }
+
+  /// Root is the only setup action for failed app-owned permissions: it runs
+  /// the fixed self grants, then refreshes Android's actual state.
+  Future<void> _ensureRootAccess() async {
+    if (_rootAccessBusy) return;
+    setState(() {
+      _rootAccessBusy = true;
+      _rootAccessError = null;
+    });
+    try {
+      await ref.read(runtimeBridgeProvider).ensureRootAccess();
+      if (mounted) await _phone.refresh();
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _rootAccessError = [error.code, ?error.message].join(': ');
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _rootAccessBusy = false);
     }
   }
 
@@ -737,13 +765,22 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
   List<Widget> _setup(PhoneStatus status) {
     final a11y = status.a11y;
     final confirmationReady = status.notifications && status.confirmationNotifications != false;
-    final showRestricted = !a11y.enabled && (status.device.mayNeedRestrictedSettings || _a11yAttemptFailed);
+    final showA11yStep = !_rootRuntimeBuild || !a11y.ok;
+    final showNotificationsStep = !_rootRuntimeBuild || !confirmationReady;
+    final showRestricted =
+        showA11yStep && !a11y.enabled && (status.device.mayNeedRestrictedSettings || _a11yAttemptFailed);
+    final showSetup = showA11yStep || showNotificationsStep || showRestricted || _rootAccessError != null;
+    final rootLabel = _rootAccessBusy
+        ? context.l10n.accessRootConfiguring
+        : _rootAccessError == null
+        ? context.l10n.accessRootAuthorize
+        : context.l10n.commonRetry;
     return [
-      if (!a11y.ok || !confirmationReady)
+      if (showSetup)
         ListPageCard(
           title: context.l10n.phoneControlSetup,
           children: [
-            if (!a11y.ok)
+            if (showA11yStep)
               PhoneStepRow(
                 step: 1,
                 done: a11y.ok,
@@ -756,8 +793,12 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
                 trailing: a11y.ok
                     ? const DoneMark()
                     : FixButton(
-                        label: a11y.enabled ? context.l10n.phoneControlGoSettings : context.l10n.phoneControlGoEnable,
-                        onPressed: _openA11y,
+                        label: _rootRuntimeBuild
+                            ? rootLabel
+                            : a11y.enabled
+                            ? context.l10n.phoneControlGoSettings
+                            : context.l10n.phoneControlGoEnable,
+                        onPressed: _rootRuntimeBuild ? _ensureRootAccess : _openA11y,
                       ),
               ),
             if (showRestricted)
@@ -771,7 +812,7 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
                 subtitleMaxLines: 2,
                 onTap: () => _push(const RestrictedSettingsGuidePage()),
               ),
-            if (a11y.ok && !confirmationReady)
+            if (showNotificationsStep)
               PhoneStepRow(
                 step: 2,
                 done: confirmationReady,
@@ -783,7 +824,18 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
                     : context.l10n.phoneControlNotificationsHint,
                 trailing: confirmationReady
                     ? DoneMark(label: context.l10n.phoneControlAllowed)
-                    : FixButton(label: context.l10n.phoneControlGoEnable, onPressed: _openAppDetails),
+                    : FixButton(
+                        label: _rootRuntimeBuild ? rootLabel : context.l10n.phoneControlGoEnable,
+                        onPressed: _rootRuntimeBuild ? _ensureRootAccess : _openAppDetails,
+                      ),
+              ),
+            if (_rootAccessError != null)
+              ListPageRow(
+                icon: AppIcons.warning,
+                iconColor: DshColors.of(context).warning,
+                title: context.l10n.accessRootFailed,
+                subtitle: _rootAccessError,
+                subtitleMaxLines: 2,
               ),
           ],
         ),

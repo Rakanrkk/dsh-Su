@@ -7,9 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import io.github.ccch1mneyyy.dsh_app.phone.DiagnosticsTool
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -45,6 +45,7 @@ class RuntimePlugin :
     private var managedSkillOwner: ManagedSkillOwner? = null
     @Volatile private var diagnosticsAttached = false
     private val diagnosticsRefresh: () -> Boolean = { refreshDiagnostics() }
+    private val main = Handler(Looper.getMainLooper())
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
@@ -133,32 +134,53 @@ class RuntimePlugin :
             "install" -> {
                 // A second call must not end the running unpack's foreground service.
                 if (controller.phase == RuntimeController.Phase.INSTALLING) return result.error("install_busy", null, null)
-                val intent = Intent(appContext, DshService::class.java).setAction(DshService.ACTION_INSTALL)
-                    .putExtra("upgrade", controller.status()["installedVersion"] != null)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appContext.startForegroundService(intent)
-                else appContext.startService(intent)
                 controller.install(dropKept = call.argument<Boolean>("dropKept") == true) { error ->
-                    appContext.startService(
-                        Intent(appContext, DshService::class.java).setAction(DshService.ACTION_INSTALL_DONE)
-                            .putExtra(DshService.EXTRA_INSTALL_OK, error == null),
-                    )
                     if (error == null) result.success(null) else result.error("install_failed", error.message, null)
                 }
             }
             "start" -> {
                 val env = (call.argument<Map<String, Any?>>("env") ?: emptyMap())
                     .mapNotNull { (k, v) -> v?.toString()?.let { k to it } }.toMap()
-                controller.start(
+                val accepted = controller.start(
                     env,
                     phoneStorage = call.argument<Boolean>("phoneStorage") == true,
                     mode = call.argument<String>("mode"),
                     visualReplies = call.argument<Boolean>("visualReplies") != false,
                 )
-                result.success(null)
+                if (accepted != null) {
+                    result.success(if (call.argument<Boolean>("returnTicket") == true) accepted else null)
+                } else {
+                    result.error("start_busy", "runtime cannot start in its current phase", null)
+                }
+            }
+            "mainProfilePatch" -> controller.readMainProfilePatch { content, error ->
+                if (error == null) result.success(mapOf("content" to content))
+                else result.error("profile_io_failed", error.message, null)
+            }
+            "writeMainProfilePatch" -> {
+                val content = call.argument<String>("content")
+                if (content == null) result.error("profile_io_failed", "missing content", null)
+                else controller.writeMainProfilePatch(content) { written, error ->
+                    if (error == null) result.success(mapOf("written" to written))
+                    else result.error("profile_io_failed", error.message, null)
+                }
+            }
+            "ensureRootAccess" -> {
+                controller.ensureRootAccess { code, reason, missing ->
+                    if (code == null) result.success(null)
+                    else result.error(code, reason, mapOf("reason" to reason, "missing" to missing))
+                }
             }
             "stop" -> {
-                controller.stop()
-                result.success(null)
+                val startTicket = call.argument<Number>("startTicket")?.toLong()
+                val onDone: (Throwable?) -> Unit = { error ->
+                    main.post {
+                        if (error == null) result.success(null)
+                        else result.error("stop_failed", error.message, null)
+                    }
+                }
+                if (startTicket == null) controller.stop(onDone)
+                else controller.stopOwnedStart(startTicket, onDone)
             }
             "getLogs" -> result.success(controller.recentLogs(call.argument<Int>("lines") ?: 500))
             "getLogSnapshot" -> result.success(controller.logSnapshot((call.argument<Int>("lines") ?: 300).coerceIn(0, 2000)))

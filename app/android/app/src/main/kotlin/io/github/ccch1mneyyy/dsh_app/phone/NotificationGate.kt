@@ -12,6 +12,8 @@ import android.content.IntentFilter
 import android.os.Build
 import android.net.Uri
 import io.github.ccch1mneyyy.dsh_app.R
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
+import io.github.ccch1mneyyy.dsh_app.notify.NotifyPostGate
 import io.github.ccch1mneyyy.dsh_app.shortcuts.EntryActivity
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -36,7 +38,14 @@ class NotificationGate(
     private val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val ids = AtomicInteger(4200)
 
+    /** Readback only: reports what the OS would show without creating anything. */
+    fun readAvailable(): Boolean = runCatching {
+        channelAvailable(CHANNEL_CONFIRM, NotificationManager.IMPORTANCE_HIGH)
+    }.getOrDefault(false)
+
+    /** Active prompt path: prepare the channel when it is allowed, then report. */
     fun available(): Boolean = runCatching {
+        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return@runCatching false
         ensureChannel()
         channelAvailable(CHANNEL_CONFIRM, NotificationManager.IMPORTANCE_HIGH)
     }.getOrDefault(false)
@@ -178,6 +187,7 @@ class NotificationGate(
         notifyResult(taskId, sessionId, null, display)
 
     private fun notifyResult(taskId: Long, sessionId: String?, host: String?, display: String?): Boolean = runCatching {
+        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return false
         val channel = if (display == null) CHANNEL_RESULT else SystemActions.CHANNEL_NOTIFY
         if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel(channel,
             AppStrings.get(app, if (display == null) R.string.phone_prompt_result_channel else R.string.phone_reminder_channel),
@@ -209,6 +219,7 @@ class NotificationGate(
         channel: String,
         ongoing: Boolean = false,
     ): String? {
+        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return null
         ensureChannel()
         val id = ids.incrementAndGet()
         val action = "${app.packageName}.PHONE_GATE." + PhoneBridge.hex(16)
@@ -265,6 +276,7 @@ class NotificationGate(
     }
 
     private fun ensureChannel() {
+        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_CONFIRM, AppStrings.get(app, R.string.overlay_channel), NotificationManager.IMPORTANCE_HIGH).apply {

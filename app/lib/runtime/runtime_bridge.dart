@@ -212,6 +212,7 @@ class RuntimeStatus {
     this.backgroundTask,
     this.longTaskEligible = false,
     this.continuedRun = false,
+    this.rootRuntime = false,
   });
 
   const RuntimeStatus.unknown() : this(phase: RuntimePhase.notInstalled);
@@ -292,6 +293,9 @@ class RuntimeStatus {
   final String? launchSelectedMode;
   final bool launchSpawned;
   final String? launchFailureReason;
+
+  /// The Android app was built with the Root runtime variant.
+  final bool rootRuntime;
 
   /// The start in progress has been turning PRoot's fake hard links into real
   /// files for more than a moment (once per install, before Direct launch).
@@ -378,6 +382,7 @@ class RuntimeStatus {
     tidyingFiles: map['tidyingFiles'] == true,
     resetPending: map['resetPending'] == true,
     continuedRun: map['continuedRun'] == true,
+    rootRuntime: map['rootRuntime'] == true,
   );
 }
 
@@ -645,12 +650,28 @@ class RuntimeBridge {
     bool phoneStorage = false,
     EngineMode? mode,
     bool visualReplies = true,
-  }) => _methods.invokeMethod<void>('start', {
-    'env': env,
-    'phoneStorage': phoneStorage,
-    'mode': mode?.name,
-    'visualReplies': visualReplies,
-  });
+  }) => _methods.invokeMethod<void>('start', _startArguments(env, phoneStorage, mode, visualReplies));
+
+  Future<int> startOwned({
+    Map<String, String> env = const {},
+    bool phoneStorage = false,
+    EngineMode? mode,
+    bool visualReplies = true,
+  }) async {
+    final arguments = _startArguments(env, phoneStorage, mode, visualReplies)..['returnTicket'] = true;
+    final ticket = await _methods.invokeMethod<int>('start', arguments);
+    if (ticket == null || ticket <= 0) throw StateError('runtime start returned no owner ticket');
+    return ticket;
+  }
+
+  Map<String, Object?> _startArguments(
+    Map<String, String> env,
+    bool phoneStorage,
+    EngineMode? mode,
+    bool visualReplies,
+  ) => {'env': env, 'phoneStorage': phoneStorage, 'mode': mode?.name, 'visualReplies': visualReplies};
+
+  Future<void> stopOwnedStart(int ticket) => _methods.invokeMethod<void>('stop', {'startTicket': ticket});
 
   Future<LastKnownGood> lastKnownGood() async {
     final map = await _methods.invokeMapMethod<Object?, Object?>('lastKnownGood');
@@ -807,6 +828,26 @@ class RuntimeBridge {
       return null;
     }
   }
+
+  /// Connects the Root channel, runs the App's fixed self grants and returns only after
+  /// the OS reports every required item granted. `root_unavailable` means Root refused,
+  /// timed out or disconnected; `root_setup_failed` details the missing items.
+  Future<void> ensureRootAccess() => _methods.invokeMethod<void>('ensureRootAccess');
+
+  /// Reads the main profile's settings layer through the native runtime
+  /// (root builds only; the app account cannot open the mode-0600 file).
+  Future<String?> readMainProfilePatch() async {
+    final map = await _methods.invokeMapMethod<Object?, Object?>('mainProfilePatch');
+    return map == null ? null : map['content'] as String?;
+  }
+
+  /// Atomically replaces the main profile's settings layer through the native
+  /// runtime. False when the write failed and the original file is untouched.
+  Future<bool> writeMainProfilePatch(String content) async {
+    final map = await _methods.invokeMapMethod<Object?, Object?>('writeMainProfilePatch', {'content': content});
+    return map != null && map['written'] == true;
+  }
+
 
   Future<void> stop() => _methods.invokeMethod<void>('stop');
 

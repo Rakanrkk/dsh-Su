@@ -3085,6 +3085,20 @@
           "before": "a1ad048cbbb7caefe5471c583f076aa8e393f534efbc5b11b625308096efdace"
         }
       }
+    },
+    "zzzzzzzzzzzzz-workspace-files-final-symlink.diff": {
+      "0.2.1-rc.4": {
+        "node_modules/@deepseek-ai/dsh-api-workspace-files/lib/index.js": {
+          "after": "e810b7ee2e13d540eae6c944698fd6ad7fcca2013bef88687146028a3e8f44a9",
+          "before": "1cdd038c3fd7ebc60642280a86ef6eadae43ff05a7bf7eb263a2e47d06676869"
+        }
+      },
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-api-workspace-files/lib/index.js": {
+          "after": "b7184887c7611b8cabf40b42b8cbe47d5df5b4784fbb586b9932b778ea0ea92e",
+          "before": "8f0f14f1699e177509f421466ad28a5b84f4274610f58b4ab84b536f1e59439a"
+        }
+      }
     }
   },
   "schema": 2,
@@ -3323,7 +3337,8 @@
       "companion-screen-lines.diff",
       "companion-screen-lines-rpc.diff",
       "phone-task-call-run-id.diff",
-      "phone-model-minimum-reasoning.diff"
+      "phone-model-minimum-reasoning.diff",
+      "zzzzzzzzzzzzz-workspace-files-final-symlink.diff"
     ],
     "ohos": [
       "cordis-effect-dispose-completion.diff",

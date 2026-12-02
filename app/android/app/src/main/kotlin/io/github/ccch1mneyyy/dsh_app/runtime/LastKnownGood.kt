@@ -3,8 +3,6 @@ package io.github.ccch1mneyyy.dsh_app.runtime
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.nio.file.FileAlreadyExistsException
-import java.nio.file.Files
 
 /** Enabled bundles, installed packages and settings layer of the main profile at one moment. */
 data class ProfileSnapshot(
@@ -17,6 +15,21 @@ data class ProfileSnapshot(
     /** `cordis.patch.yml` text, or null when the file is absent. */
     val patch: String?,
 )
+
+/** One read of the main profile on disk, with the failure kept explicit for Root600. */
+sealed class LkgDisk {
+    /** The profile is there and parsed. */
+    data class Ok(val snapshot: ProfileSnapshot) : LkgDisk()
+
+    /** `package.json` does not exist yet — DSH has not created the profile. */
+    object Missing : LkgDisk()
+
+    /** `package.json` exists but does not parse. */
+    data class Corrupt(val cause: String) : LkgDisk()
+
+    /** `package.json` exists but cannot be read (for example permission denied under Root600). */
+    data class Unreadable(val cause: String) : LkgDisk()
+}
 
 /**
  * What restoring the last good snapshot changes in the current profile: the bundle list
@@ -79,17 +92,46 @@ data class LkgPlan(
 /**
  * The last good plugin set of profile `web`, kept outside the rootfs in
  * `filesDir/runtime/lkg/lkg.json` and recorded after each healthy two-minute normal run.
+ *
+ * Reads, restores and the settings-layer replacement all go through [RuntimeFileAccess]
+ * (the root shell under Root600, plain files under proot) and share the writer lock
+ * DSH itself takes on `package.json` (`ProfileLock`, mirroring `dsh-atomic-write`).
  */
 object LastKnownGood {
     class Record(val at: Long, val snapshot: ProfileSnapshot)
 
+    private const val PKG_NAME = "package.json"
+    private const val PATCH_NAME = "cordis.patch.yml"
+
     fun webDir(rootfs: File): File = File(rootfs, "root/.dsh/profiles/web")
 
-    /** The main profile as it is now; null before DSH has created it. */
+    /** The main profile as it is now; null before DSH has created it. Corrupt JSON still throws. */
     fun read(rootfs: File): ProfileSnapshot? {
         val dir = webDir(rootfs)
         val pkg = profileSource(rootfs, "package.json") ?: return null
-        return parse(JSONObject(pkg.readText()), dir, rootfs)
+        return parse(JSONObject(pkg.readText()), dir, rootfs, files = null)
+    }
+
+    /**
+     * The main profile as it is now, with the outcome kept explicit: [LkgDisk.Missing]
+     * before DSH has created it, [LkgDisk.Corrupt] when `package.json` does not parse,
+     * [LkgDisk.Unreadable] when an existing file cannot be read (permission denied
+     * under Root600).
+     */
+    internal fun readDetailed(files: RuntimeFileAccess, rootfs: File): LkgDisk {
+        val pkg = files.file(File(webDir(rootfs), PKG_NAME))
+        if (!pkg.isFile) return LkgDisk.Missing
+        val text = try {
+            files.readText(pkg)
+        } catch (e: Exception) {
+            return LkgDisk.Unreadable(e.message ?: "package.json unreadable")
+        }
+        val json = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            return LkgDisk.Corrupt(e.message ?: "package.json unparsable")
+        }
+        return LkgDisk.Ok(parse(json, webDir(rootfs), rootfs, files))
     }
 
     // Capture happens before a PRoot start materializes tawc names. Resolve only for reads;
@@ -119,7 +161,7 @@ object LastKnownGood {
         return true
     }
 
-    private fun parse(json: JSONObject, dir: File, rootfs: File): ProfileSnapshot {
+    private fun parse(json: JSONObject, dir: File, rootfs: File, files: RuntimeFileAccess?): ProfileSnapshot {
         val bundles = json.optJSONObject("dsh")?.optJSONObject("profile")?.optJSONArray("bundles").strings()
         val depsJson = json.optJSONObject("dependencies")
         val deps = LinkedHashSet<String>()
@@ -127,16 +169,27 @@ object LastKnownGood {
         val versions = LinkedHashMap<String, String>()
         for (name in deps) {
             val version = try {
-                val text = io.github.ccch1mneyyy.dsh_app.files.GuestFiles.resolve(
-                    rootfs, "/root/.dsh/profiles/web/node_modules/$name/package.json", PhoneStorage.GUEST_PATH,
-                )?.readText() ?: continue
+                val text = if (files != null) {
+                    val pkgFile = files.file(File(dir, "node_modules/$name/package.json"))
+                    if (!pkgFile.isFile) continue
+                    files.readText(pkgFile)
+                } else {
+                    io.github.ccch1mneyyy.dsh_app.files.GuestFiles.resolve(
+                        rootfs, "/root/.dsh/profiles/web/node_modules/$name/package.json", PhoneStorage.GUEST_PATH,
+                    )?.readText() ?: continue
+                }
                 JSONObject(text).optString("version")
             } catch (_: Exception) {
                 null
             }
             if (!version.isNullOrEmpty()) versions[name] = version
         }
-        val patch = profileSource(rootfs, "cordis.patch.yml")?.readText()
+        val patch = if (files != null) {
+            val patchFile = files.file(File(dir, PATCH_NAME))
+            if (patchFile.isFile) files.readText(patchFile) else null
+        } else {
+            profileSource(rootfs, "cordis.patch.yml")?.readText()
+        }
         return ProfileSnapshot(bundles, deps, versions, patch)
     }
 
@@ -175,73 +228,49 @@ object LastKnownGood {
     }
 
     /**
-     * Applies [LkgPlan.of] to the main profile under DSH's `package.json.lock`. The settings
-     * layer being replaced is kept as `cordis.patch.yml.bak-<stamp>`.
+     * Applies [LkgPlan.of] to the main profile under DSH's `package.json.lock`
+     * ([ProfileLock], the same file DSH's plugin manager locks before it touches this
+     * profile). The settings layer being replaced is kept as `cordis.patch.yml.bak-<stamp>`,
+     * written through the same root-aware seam; a held lock makes this throw [busyConfig]
+     * after [lockWaitMs] instead of writing.
      */
-    fun restore(
-        rootfs: File, lkg: ProfileSnapshot, stamp: String,
+    internal fun restore(
+        files: RuntimeFileAccess,
+        rootfs: File,
+        lkg: ProfileSnapshot,
+        stamp: String,
         missingConfig: String = "找不到主配置 profiles/web/package.json", // l10n:keep test default
         busyConfig: String = "插件配置正被别的程序修改，稍后再试", // l10n:keep test default
+        setPrivateMode: (File) -> Boolean = RootProfileIo::setPrivateMode,
+        lockWaitMs: Long = ProfileLock.DEFAULT_WAIT_MS,
+        pid: () -> Long = ProfileLock::currentPid,
+        alive: (Long) -> Boolean = { ProfileLock.isAlive(it) },
+        sleep: (Long) -> Unit = Thread::sleep,
     ): LkgPlan {
         val dir = webDir(rootfs)
-        val pkg = File(dir, "package.json")
-        if (profileSource(rootfs, "package.json") == null) throw IllegalStateException(missingConfig)
-        return withLock(pkg, busyConfig) {
-            val source = profileSource(rootfs, "package.json") ?: throw IllegalStateException(missingConfig)
-            val json = JSONObject(source.readText())
-            val plan = LkgPlan.of(lkg, parse(json, dir, rootfs))
+        val pkg = files.file(File(dir, PKG_NAME))
+        if (!pkg.isFile) throw IllegalStateException(missingConfig)
+        return ProfileLock.withLock(files, pkg, busyConfig, waitMs = lockWaitMs, pid = pid, alive = alive, sleep = sleep) {
+            val json = JSONObject(files.readText(pkg))
+            val plan = LkgPlan.of(lkg, parse(json, dir, rootfs, files))
             if (plan.bundlesChanged) {
                 val dsh = json.optJSONObject("dsh") ?: JSONObject().also { json.put("dsh", it) }
                 val profile = dsh.optJSONObject("profile") ?: JSONObject().also { dsh.put("profile", it) }
                 profile.put("bundles", JSONArray(plan.target))
                 // Android's org.json escapes every '/' as "\/"; undo that so the file stays as DSH writes it.
-                SafeMode.writeAtomic(pkg, json.toString(2).replace("\\/", "/") + "\n")
+                RootProfileIo.atomicReplace(files, pkg, json.toString(2).replace("\\/", "/") + "\n", setPrivateMode)
             }
             if (plan.patchChanged) {
-                val patchFile = File(dir, "cordis.patch.yml")
-                profileSource(rootfs, "cordis.patch.yml")?.copyTo(File(dir, "cordis.patch.yml.bak-$stamp"), overwrite = true)
+                val patchFile = files.file(File(dir, PATCH_NAME))
+                if (patchFile.isFile) {
+                    val previous = files.readText(patchFile)
+                    RootProfileIo.atomicReplace(files, files.file(File(dir, "$PATCH_NAME.bak-$stamp")), previous, setPrivateMode)
+                }
                 val text = lkg.patch
-                if (text != null) SafeMode.writeAtomic(patchFile, text) else Files.deleteIfExists(patchFile.toPath())
+                if (text != null) RootProfileIo.atomicReplace(files, patchFile, text, setPrivateMode)
+                else files.delete(patchFile, recursive = false)
             }
             plan
-        }
-    }
-
-    /**
-     * DSH's writer lock (`dsh-atomic-write`): a sibling `<file>.lock` created exclusively,
-     * holding the writer's pid; a lock whose pid no longer exists is taken over.
-     */
-    private fun <T> withLock(file: File, busyConfig: String, block: () -> T): T {
-        val lock = File(file.path + ".lock")
-        val deadline = System.currentTimeMillis() + 3000
-        val owner = File.createTempFile(".dsh-lkg-lock-", ".pid", file.parentFile)
-        var published = false
-        try {
-            // Readers follow the relative link, which is published only after its PID is complete.
-            owner.writeText("${android.os.Process.myPid()}\n")
-            while (true) {
-                try {
-                    Files.createSymbolicLink(lock.toPath(), owner.toPath().fileName)
-                    published = true
-                    break
-                } catch (_: FileAlreadyExistsException) {
-                    // Keep the existing PID read and stale-lock takeover rules.
-                }
-                val holder = try {
-                    lock.readText().trim().toIntOrNull()
-                } catch (_: Exception) {
-                    null
-                }
-                if (holder != null && !File("/proc/$holder").exists()) {
-                    if (lock.delete()) continue
-                }
-                if (System.currentTimeMillis() > deadline) throw IllegalStateException(busyConfig)
-                Thread.sleep(50)
-            }
-            return block()
-        } finally {
-            // A lock we could not unlink must keep its readable PID record.
-            if (!published || lock.delete()) owner.delete()
         }
     }
 

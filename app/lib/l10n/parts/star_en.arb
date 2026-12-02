@@ -1,5 +1,5 @@
 {
-  "starPromptTitle": "{hours, plural, =0{I’ve kept you company in DSH Go for half an hour now~} =1{I’ve kept you company in DSH Go for an hour now~} other{I’ve kept you company in DSH Go for {hours} hours now~}}",
+  "starPromptTitle": "{hours, plural, =0{I’ve kept you company in DSH SU for half an hour now~} =1{I’ve kept you company in DSH SU for an hour now~} other{I’ve kept you company in DSH SU for {hours} hours now~}}",
   "@starPromptTitle": {
     "placeholders": {
       "hours": {
@@ -7,7 +7,7 @@
       }
     }
   },
-  "starPromptBody": "DSH Go is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!",
+  "starPromptBody": "DSH SU is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!",
   "starPromptPlea": "Pretty please~ It really matters!!",
   "starPromptBody2": "Looks like you like it here! A Star takes a few seconds, helps more people find DSH Go, and keeps this little whale going!",
   "starPromptPlea2": "Just one star from you~",
@@ -20,7 +20,7 @@
   "starPromptStar": "Star it on GitHub",
   "starPromptDone": "Already starred",
   "starPromptLater": "Maybe later",
-  "starSettingsTitle": "Star DSH Go on GitHub",
+  "starSettingsTitle": "Star DSH SU on GitHub",
   "starMonthTitle": "DSH Go is one month old⁠~",
   "starMonthBody": "In its first month of public beta, DSH Go shipped 20+ releases and loads of new features, and it’s still free and open source. The more Stars, the more people find it — on its one-month birthday, would you give it one?",
   "starMonthPlea": "Over 35,000 people have starred it already — yours is the one missing⁠~ Help make AI for everyone!"

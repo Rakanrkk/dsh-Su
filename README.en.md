@@ -1,29 +1,52 @@
 <p align="center">
-  <a href="README.md">简体中文</a> · <b>English</b>
+  <a href="README.md">简体中文</a> · <b>English</b> · <a href="docs/dsh-su.md">dsh-Su Architecture & Status (ZH)</a> · <a href="#build-from-source">Build from Source</a> · <a href="docs/guide/README.md#english">User Guide</a> · <a href="docs/dsh-su-roadmap.en.md">Roadmap &amp; Progress</a>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-en-dark.webp">
-    <img src="docs/assets/hero-en-light.webp" alt="DSH Go: DeepSeek Harness, in your pocket" width="100%">
+    <img src="docs/assets/hero-en-light.webp" alt="DeepSeek Harness, in your pocket" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  A mobile client for DeepSeek Harness. Android is released; iOS is in development and device testing, and currently needs a Mac build signed with your own team (<a href="app/ios/README.md">iOS project</a> · <a href="docs/architecture.md">architecture</a>).
+  DSH SU is a DeepSeek Harness client for rooted Android devices: grant Root and run DSH right on your phone, or drive the one on your computer. iOS is in development and device testing, and currently needs a Mac build signed with your own team (<a href="app/ios/README.md">iOS project</a> · <a href="docs/architecture.md">architecture</a>). HarmonyOS work continues too.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ccch1mneyyy/dsh-go/releases/latest"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-4B67B4?style=flat-square&logo=android&logoColor=white&labelColor=2B3245"></a>
+  <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.2"><img alt="dsh-Su v1.2.0-dev.2 development trial" src="https://img.shields.io/badge/dsh--Su-v1.2.0--dev.2-D97706?style=flat-square&labelColor=2B3245"></a>
+  <a href="https://github.com/ccch1mneyyy/dsh-Go"><img alt="Upstream DSH Go" src="https://img.shields.io/badge/upstream-ccch1mneyyy%2Fdsh--Go-4B67B4?style=flat-square&logo=github&logoColor=white&labelColor=2B3245"></a>
+  <a href="#build-from-source"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-4B67B4?style=flat-square&logo=android&logoColor=white&labelColor=2B3245"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-4B67B4?style=flat-square&labelColor=2B3245"></a>
   <a href="https://forum.dshtui.com"><img alt="Forum" src="https://img.shields.io/badge/forum-forum.dshtui.com-4B67B4?style=flat-square&labelColor=2B3245"></a>
   <a href="https://qm.qq.com/q/OEy2RqZnqY"><img alt="QQ group 1132118290" src="https://img.shields.io/badge/QQ%20group-1132118290-4B67B4?style=flat-square&logo=tencentqq&logoColor=white&labelColor=2B3245"></a>
 </p>
 
-<p align="center">
-  <a href="https://trendshift.io/repositories/319451"><img src="https://trendshift.io/api/badge/trendshift/repositories/319451/daily" alt="DSH Go: #1 on Trendshift's all-language daily ranking (2026-10-30)" width="250" height="55"></a><br>
-  <sub>#1 on Trendshift's all-language daily ranking · 2026-10-30</sub>
-</p>
+## Roadmap and progress
+
+The current priority is a usable Root AI workbench: the current development trial is [`v1.2.0-dev.2`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.2) (prerelease, not validated on real hardware), providing an **arm64-v8a** APK; the earlier v1.2.0-dev.1 remains in the Release history. See the [full roadmap](docs/dsh-su-roadmap.en.md) for the launch scope and milestone goals.
+
+| Milestone | Goal |
+| --- | --- |
+| M1 Usable core product | `1.2.0-dev.1` public development trial → `1.2.0-rc.N` feedback convergence → `1.2.0` release |
+| M2 Complete phone execution | Target `1.3.0`: direct system operations, reliable main-screen actions, non-intrusive background execution, user handoff |
+| M3 Automation workspace | Target `1.4.0`: status, results and cancellation for scheduled and long jobs; plugin-based tools, skills and workflows |
+
+## About dsh-Su (Root Branch)
+
+This repository is **`dsh-Su`** ([`Rakanrkk/dsh-Su`](https://github.com/Rakanrkk/dsh-Su)), maintained as a minimal patch set in long-term parallel development with upstream [`ccch1mneyyy/dsh-Go`](https://github.com/ccch1mneyyy/dsh-Go) — ongoing maintenance focuses on the Root patch layer while general features and fixes follow upstream — for enthusiasts, phone modders, and developers. It preserves the original UI, chat, tools, plugins, remote host connectivity, author credits, and [AGPL-3.0](LICENSE) license attribution. See [docs/dsh-su.md](docs/dsh-su.md) for architecture and current verification status.
+
+```mermaid
+flowchart LR
+  UI["Flutter App · DSH SU<br/>io.github.rakanrkk.dsh_su"] -->|Binder IPC + PFD| Libsu["libsu 6.0.0<br/>non-daemon RootService"]
+  Libsu --> Runc["Official runc 1.4.3<br/>mount-only private ns · UID/GID 0"]
+  Runc --> Engine["Ubuntu 24.04 rootfs<br/>Node.js + DSH Engine (127.0.0.1:3080)"]
+  UI -->|SSH / DSH Remote| Remote["Desktop / Server DSH"]
+```
+
+- **Architecture**: `RootService` acts purely as a UID 0 process bridge rather than reimplementing DSH. It uses a `libsu` `6.0.0` non-daemon `RootService` and official `runc` `1.4.3` over the embedded Ubuntu 24.04 rootfs in a mount-only private namespace (no PID namespace, running as `UID/GID 0` with inherited capabilities preserved).
+- **Identity and Build Isolation**: Built via `tooling/build-root-apk.sh` (which fetches and verifies official `runc` 1.4.3 binaries through `tooling/fetch-runc-assets.sh`), with package name `io.github.rakanrkk.dsh_su` and launcher label `DSH SU` for side-by-side installation with upstream `DSH Go`. Update sources are isolated to `Rakanrkk/dsh-Su`.
+- **Compatibility Targets & Verified Scope**: Development trials provide an arm64-v8a APK; the Android 14 ARM64 emulator core-use validation is a v1.2.0-dev.1 historical record and does not stand in for current-version acceptance. Legacy x86_64 and ARM checks apply to their historical versions only. See [docs/dsh-su.md](docs/dsh-su.md) for results by version, ABI, and root framework.
 
 <br>
 
@@ -42,20 +65,16 @@
 <br>
 
 <a id="download"></a>
-<h3 align="center">Download DSH Go</h3>
+<h3 align="center">Downloads & Builds</h3>
 
-<p align="center">Get the latest APK from GitHub Releases or the download page at go.dshtui.com. Most phones need the arm64 package.</p>
+<p align="center">The current public development trial of <code>dsh-Su</code> is <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.2"><code>v1.2.0-dev.2</code></a> (prerelease). Releases provides an <code>arm64-v8a</code> APK, public metadata and SHA-256 checksum files; see <a href="docs/dsh-su.md">Architecture &amp; Status</a> for per-framework test scope. For a stable rootless (PRoot) client, download upstream <b>DSH Go</b>.</p>
 
 <p align="center">
-  <a href="https://github.com/ccch1mneyyy/dsh-go/releases/latest"><img alt="Download from GitHub Releases" src="https://img.shields.io/badge/GitHub%20Releases-Download%20APK-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://go.dshtui.com/download"><img alt="Download from go.dshtui.com" src="https://img.shields.io/badge/go.dshtui.com-Download%20page-4B67B4?style=for-the-badge&labelColor=2B3245"></a>
+  <a href="#build-from-source"><img alt="Build dsh-Su from Source" src="https://img.shields.io/badge/dsh--Su-Build%20from%20Source-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://github.com/ccch1mneyyy/dsh-Go/releases/latest"><img alt="Upstream DSH Go Releases" src="https://img.shields.io/badge/Upstream%20DSH%20Go-Releases-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://go.dshtui.com/download"><img alt="Download from go.dshtui.com" src="https://img.shields.io/badge/go.dshtui.com-Upstream%20Site-4B67B4?style=for-the-badge&labelColor=2B3245"></a>
 </p>
 
 <p align="center">
-  <b>Thank you for supporting DSH Go! The download page currently provides Android APKs. iOS is still in development and device testing, with no public install package yet; HarmonyOS work continues too.</b>
-</p>
-
-<p align="center">
-  <a href="https://github.com/ccch1mneyyy/dsh-go/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/ccch1mneyyy/dsh-go?style=flat-square&logo=github&label=Star&color=4B67B4&labelColor=2B3245"></a>
+  <a href="https://github.com/Rakanrkk/dsh-Su/stargazers"><img alt="dsh-Su stars" src="https://img.shields.io/github/stars/Rakanrkk/dsh-Su?style=flat-square&logo=github&label=dsh-Su%20Star&color=4B67B4&labelColor=2B3245"></a>&emsp;<a href="https://github.com/ccch1mneyyy/dsh-Go/stargazers"><img alt="Upstream DSH Go stars" src="https://img.shields.io/github/stars/ccch1mneyyy/dsh-Go?style=flat-square&logo=github&label=Upstream%20Star&color=4B67B4&labelColor=2B3245"></a>
 </p>
 
 <p align="center">
@@ -67,7 +86,7 @@
 
 <h3 align="center">Runs on your phone. Drives your computer.</h3>
 
-<p align="center">A Linux environment built in, no root and no Termux. Switch to the DSH on your computer in one tap.</p>
+<p align="center">Grant Root and no separate Termux install is needed; the app prepares the runtime itself. Switch to the DSH on your computer in one tap.</p>
 
 <p align="center">
   <picture>
@@ -158,7 +177,7 @@
 
 <h3 align="center">Phone control</h3>
 
-<p align="center">DSH reads the screen and taps for you. Sensitive actions stay with you by default; understand the risks before relaxing app rules or lifting limits.</p>
+<p align="center">DSH reads the screen and taps for you, with three confirmation levels you choose. Sensitive actions ask for confirmation per your chosen mode and tasks stop at any time; Root commands and model suggestions still need your own careful authorization (see [security policy](SECURITY.en.md)).</p>
 
 <p align="center">
   <picture>
@@ -171,12 +190,12 @@
 
 ## Features
 
-DSH Go combines a chat interface, an on-device runtime and remote connections. It is a third-party project built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The DSH engine runs on your phone; model requests are still handled by the model provider you configure.
+dsh-Su combines a chat interface, an on-device runtime and remote connections. It is a third-party project built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The DSH engine runs on your phone; model requests are still handled by the model provider you configure.
 
-- **On-device runtime:** install Ubuntu, Node.js and DSH from the app without Root or a separate Termux installation.
-- **Remote connections:** use DSH on a computer or server through SSH or [DSHarness Remote](https://github.com/liguobao/ds-harness-remote), developed by Li Guobao (liguobao).
+- **On-device runtime:** with Root granted, the app installs Ubuntu, Node.js and DSH itself, with no separate Termux installation.
+- **Remote connections:** use DSH on a computer or server through SSH or [DSHarness Remote](https://github.com/liguobao/ds-harness-remote).
 - **Chat and tools:** switch models, send images, use voice input, and respond to tool approvals and questions. Chat and web interfaces are available.
-- **Plugin interfaces:** use native tool cards, forms and panels from plugins adapted for DSH Go. This repository includes an SDK, guides and examples.
+- **Plugin interfaces:** use native tool cards, forms and panels from plugins adapted for DSH. This repository includes an SDK, guides and examples.
 - **Phone control:** after you enable the required permissions, let the local engine read the screen, tap and type. You can stop it at any time.
 - **Sharing and appearance:** share, export and replay conversations, and customize themes, icons and pets.
 
@@ -184,15 +203,17 @@ Capabilities depend on the host and connection. DSHarness Remote currently accep
 
 ## Install
 
-Installation requires Android 8.0 (API 26) or later. The **arm64** package on the Releases page is for typical 64-bit Android phones; the x64 package for x86_64 devices and emulators is under “Other builds” at the end of the release notes. This repository has no 32-bit ARM build.
+Installation requires Android 8.0 (API 26) or later. The current `v1.2.0-dev.2` development trial (prerelease, not yet verified on a real device) provides an **arm64-v8a** APK with a SHA-256 checksum and public metadata JSON file. This repository has no 32-bit ARM build.
 
-1. Download the APK for your device architecture from [GitHub Releases](https://github.com/ccch1mneyyy/dsh-go/releases/latest) or the [download page](https://go.dshtui.com/download), and follow Android's prompt to allow that installation source.
+1. Download the arm64-v8a APK from [dsh-Su `v1.2.0-dev.2` Releases](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.2). When you first start the on-device engine, allow `DSH SU` in your root manager. Upstream rootless PRoot builds are available at [ccch1mneyyy/dsh-Go Releases](https://github.com/ccch1mneyyy/dsh-Go/releases/latest) and the [download page](https://go.dshtui.com/download).
 2. On first launch, choose an on-device runtime or a remote host.
 3. Configure a model and its credentials for the selected host, then start a conversation. Some remote providers must be configured on the host itself.
 
 A remote-only setup does not need a local runtime on the phone. Phone control works with the local engine outside safe mode and requires permissions such as Accessibility, as explained in the app. Non-disruptive mode additionally requires Android 14 or later and Shizuku or self-ADB. Follow the [user guide](docs/guide/README.md) for setup.
 
-The local engine uses compatible PRoot startup by default. Direct startup is off by default in Developer options; see [Troubleshooting](docs/guide/en/11-faq.md) for compatibility and fallback behavior. The current Android build targets APK sideloading, not Google Play distribution.
+Upstream builds use PRoot startup by default; `dsh-Su` (`BuildConfig.ROOT_RUNTIME = true`) launches the local container runtime through `libsu` `RootService` + `runc` (see [docs/dsh-su.md](docs/dsh-su.md)). The current Android build targets APK sideloading, not Google Play distribution.
+
+After downloading, verify `SHA256SUMS` from the Release page: run `sha256sum -c SHA256SUMS` in the download folder (the list covers this APK only). Older builds cannot reliably discover this repository's development prereleases: for the first upgrade, download the new APK from this repository's Release page and install it over the top; later versions check this repository for updates. v1.2.0-dev.2 replaces the bundled runtime: after upgrading, the Linux environment is rebuilt from the new archive, and anything installed inside it via apt or similar must be reinstalled; chats and settings are unaffected.
 
 ## Data and permissions
 
@@ -200,23 +221,13 @@ Model requests go to the provider you configure. During phone-control tasks, rel
 
 “Send anonymous usage statistics” is on by default. You can turn it off during onboarding or in Settings → Privacy and sharing. See [Troubleshooting](docs/guide/en/11-faq.md) for the fields collected and what happens when it is disabled. Review content before sharing it; recipients can save a copy of a shared link or file's contents.
 
-## Risks and disclaimer
-
-DSH Go is an unofficial community project. It is not affiliated with, endorsed by, or a representative of DeepSeek. Before using it, please understand:
-
-- **AI is fallible:** answers, code and actions may be wrong, and malicious instructions in web pages, messages or files may mislead it. Verify important results; do not rely solely on AI output for high-stakes medical, legal or investment decisions.
-- **Tools have real effects:** commands and file changes on local or remote hosts, as well as phone control, may cause data loss, privacy breaches, or harm to accounts, funds or devices. Skipping confirmations, relaxing app rules or lifting limits reduces safeguards; confirmation and blocking mechanisms cannot eliminate all risks. Keep default protections, grant only necessary permissions, and avoid lifting limits on devices holding payment or banking details. See the [phone-control guide](docs/guide/en/04-phone-control.md).
-- **Third-party services and costs:** models, remote hosts and plugins operate under their own terms. Data handling, availability and charges depend on the services and configuration you choose. Running locally does not mean the model is offline or that data never leaves the device.
-- **Take precautions:** back up important data, connect only to trusted hosts, install only trusted plugins, and monitor model usage and costs. Do not leave AI unattended on irreversible or high-risk tasks.
-- **No warranty and limits of liability:** to the extent permitted by applicable law, the software is provided “as is,” without guarantees of accuracy, continuous availability or fitness for a particular purpose. See sections 15–17 of [LICENSE](LICENSE) for warranty disclaimers and liability limits. This notice does not exclude or limit liability that cannot legally be excluded or limited, or reduce your statutory rights.
-
 ## FAQ
 
 <details>
 <summary><b>Is this an official DeepSeek app?</b></summary>
 <br>
 
-No. DSH Go is an unofficial client made by the community, built on the open-source [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). DSH itself runs on your phone; model requests go to the provider you configure, so it needs a connection and bills your account with that provider.
+No. dsh-Su is an unofficial client made by the community, built on the open-source [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). DSH itself runs on your phone; model requests go to the provider you configure, so it needs a connection and bills your account with that provider.
 
 </details>
 
@@ -224,7 +235,7 @@ No. DSH Go is an unofficial client made by the community, built on the open-sour
 <summary><b>Is it safe?</b></summary>
 <br>
 
-The local web interface only answers to the app itself. Shared links are end-to-end encrypted: the key lives only in the link, and the server never sees the content, but anyone with the complete link can read and save it. Phone control retains sensitive-action protections by default; relaxing app rules or using “Lift limits” reduces those protections. Safeguards cannot guarantee zero risk. See [Risks and disclaimer](#risks-and-disclaimer) and the [phone-control guide](docs/guide/en/04-phone-control.md).
+The local web interface only answers to the app itself. Shared links are end-to-end encrypted: the key lives only in the link, and the server never sees the content. Phone control does not bypass confirmations: sensitive actions ask per your chosen confirmation mode and tasks stop at any time; Root commands and model suggestions still need your own careful authorization (see the [security policy](SECURITY.en.md)).
 
 </details>
 
@@ -232,7 +243,7 @@ The local web interface only answers to the app itself. Shared links are end-to-
 <summary><b>Will the system kill it in the background?</b></summary>
 <br>
 
-Some battery savers hold apps back. When that happens, DSH Go tells you and opens the right setting, on vivo, Xiaomi, Huawei, Honor and OPPO.
+Some battery savers hold apps back. When that happens, the app tells you and opens the right setting, on vivo, Xiaomi, Huawei, Honor and OPPO.
 
 </details>
 
@@ -240,7 +251,7 @@ Some battery savers hold apps back. When that happens, DSH Go tells you and open
 <summary><b>What phone do I need?</b></summary>
 <br>
 
-Android 8 or later. On a phone, download the package on the Releases page; the x86_64 build for emulators is under “Other builds” at the end of the release notes. Running DSH on the phone needs the built-in environment, so keep about 1 GB free; connecting to DSH on a computer or server doesn't.
+Android 8 or later. On a phone, download the package on the Releases page; the current development trial provides arm64-v8a only. Running DSH on the phone needs the built-in environment, so keep about 1 GB free; connecting to DSH on a computer or server doesn't.
 
 </details>
 
@@ -248,10 +259,15 @@ Android 8 or later. On a phone, download the package on the Releases page; the x
 <summary><b>Is it open source?</b></summary>
 <br>
 
-Yes. The code is in this repository under [AGPL-3.0](LICENSE); `sdk/` and `examples/` are MIT. The DSH Go name and logo, and the mascots Deepy and Whale girl, are not covered by the open-source license; see [ASSETS.md](ASSETS.md). Credit requirements for forks and redistributed builds are in [License scope and redistribution](#license-scope-and-redistribution).
+Yes. The code is in this repository under [AGPL-3.0](LICENSE); `sdk/` and `examples/` are MIT. The DSH Go name and logo, and the mascots Deepy and Whale girl, are not covered by the open-source license; see [ASSETS.md](ASSETS.md).
 
 </details>
 
+## Feedback
+
+For usage questions and bugs, open an [issue](https://github.com/Rakanrkk/dsh-Su/issues) with the app version and reproduction steps. Do not post security details publicly — report them privately per [SECURITY.en.md](SECURITY.en.md).
+
+<a id="build-from-source"></a>
 ## Build from source
 
 The following workflow targets **Linux x86_64**. The toolchain script currently defaults to JDK 17, Flutter 3.47.7 and the Android SDK/NDK. The app requires Dart `^3.13.5`. Prepare Bash, Git, curl, tar, unzip, xz, Python 3, zstd (for unpacking zstd-compressed deb archives when Python does not provide `compression.zstd`), file and standard GNU utilities. Resolving Ubuntu package locks again also requires gpgv.
@@ -259,8 +275,8 @@ The following workflow targets **Linux x86_64**. The toolchain script currently 
 Start with the complete source tree and project assets. Fonts, images and other files declared in `app/pubspec.yaml` are build inputs. The following script generates the runtime bundle.
 
 ```bash
-git clone https://github.com/ccch1mneyyy/dsh-go.git
-cd dsh-go
+git clone https://github.com/Rakanrkk/dsh-Su.git
+cd dsh-Su
 
 bash tooling/setup-toolchain.sh
 source tooling/env.sh
@@ -268,6 +284,10 @@ flutter --version
 java -version
 
 bash runtime/build-runtime.sh arm64-v8a
+# Build dsh-Su (fetches and verifies official runc 1.4.3, package io.github.rakanrkk.dsh_su, label DSH SU)
+bash tooling/build-root-apk.sh -f arm64 --keep-daemon
+
+# Or build the default upstream PRoot package (package io.github.ccch1mneyyy.dsh_app)
 DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh -f arm64 --keep-daemon
 ```
 
@@ -279,6 +299,7 @@ For an x86_64 APK, generate its runtime first:
 
 ```bash
 bash runtime/build-runtime.sh x86_64
+bash tooling/build-root-apk.sh -f x64 --keep-daemon
 DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh -f x64 --keep-daemon
 ```
 
@@ -287,6 +308,7 @@ Without `app/android/key.properties`, a local release build uses debug signing. 
 To inspect APK build commands without building:
 
 ```bash
+bash tooling/build-root-apk.sh --dry-run -f all
 DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --dry-run -f all
 ```
 
@@ -300,14 +322,15 @@ DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --dry-run -f all
 | `runtime/` | Android Linux runtime assembly, iOS runtime specialization, engine patches and the app bridge |
 | `sdk/plugin-kit/` | Native plugin authoring kit, used from the repository and not published to npm |
 | `examples/plugins/` | Example plugins |
+| `docs/dsh-su.md` | `dsh-Su` Root architecture, status and verification notes |
 | `docs/guide/`, `docs/plugins/`, `docs/pets/`, `docs/live2d/` | User guides, plugin development, pet packs and Live2D companion authoring |
 | `docs/assets/` | Showcase images, pet animations and community QR codes used on this page |
-| `tooling/` | Toolchain, Android APK/iOS development build, and diagnostic scripts |
+| `tooling/` | Toolchain, `build-root-apk.sh` / `build-apk.sh`, Android APK and iOS development builds, and diagnostic scripts |
 | `services/`, `site/`, `infra/` | Companion sharing service, website and deployment materials |
 
 ## Contribute
 
-Report bugs and suggest improvements in [Issues](https://github.com/ccch1mneyyy/dsh-go/issues). For code, documentation and translation changes, start with [CONTRIBUTING.en.md](CONTRIBUTING.en.md). Plugin authors can use the [plugin guides](docs/plugins/en/README.md) and [SDK](sdk/plugin-kit/README.en.md).
+Report bugs and suggest improvements in [Rakanrkk/dsh-Su Issues](https://github.com/Rakanrkk/dsh-Su/issues). For code, documentation and translation changes, start with [CONTRIBUTING.en.md](CONTRIBUTING.en.md). Plugin authors can use the [plugin guides](docs/plugins/en/README.md) and [SDK](sdk/plugin-kit/README.en.md).
 
 Report security issues through [SECURITY.en.md](SECURITY.en.md). Keep vulnerability details and credentials out of public issues.
 
@@ -330,23 +353,13 @@ Report security issues through [SECURITY.en.md](SECURITY.en.md). Keep vulnerabil
 
 ## Friends' Links
 
-- **[DSH-TUI](https://dshtui.com/)**: the interactive terminal UI for DeepSeek Harness by the same author — the desktop counterpart to DSH Go, with a pixel whale, live status and time travel ([GitHub](https://github.com/ccch1mneyyy/dsh-TUI)).
-
-## License scope and redistribution
-
-The code is open source under [AGPL-3.0](LICENSE), and forking it to study, self-host or build on is welcome. Please respect the original author and project origin:
-
-- **Please contact the author before making modifications.** If you plan to modify this project, develop it further or publish a derivative product, please contact the original author, ccch1mneyyy, through [Issues](https://github.com/ccch1mneyyy/dsh-go/issues) or the [community](#community) in advance and describe your intended use and plans.
-- **Please credit the upstream repository and author in forks.** When publishing a modified version, please clearly credit <https://github.com/ccch1mneyyy/dsh-go> and the original author, [ccch1mneyyy](https://github.com/ccch1mneyyy), in the repository README, in-app About screen and release page. Retain copyright, license and modification notices as required by the applicable license.
-- **No unauthorized commercial reskins.** Do not use this project's brand graphics or protected assets, including Deepy and Whale girl, in reskinned products for sale, paid distribution or other commercial products without permission. Do not violate the applicable license by removing required copyright and license notices or distributing derivative code without the required source, or impersonate the original author or an official release.
-- **The name and assets are separate.** The DSH Go name and logo, and the Deepy and Whale girl mascots, are not covered by AGPL-3.0. Ship a modified build under your own name and assets; see [ASSETS.md](ASSETS.md).
-
-**License clarification:** AGPL-3.0 permits modification, redistribution and commercial use subject to its terms. Advance contact and the requested credit locations above are collaboration requests from the author, not additional restrictions on the code license. Brand and asset use remains subject to their own terms; this notice does not change the licenses of `sdk/`, `examples/` or third-party content.
+- **[DSH-TUI](https://dshtui.com/)**: the interactive terminal UI for DeepSeek Harness by the same author — the desktop counterpart to dsh-Su, with a pixel whale, live status and time travel ([GitHub](https://github.com/ccch1mneyyy/dsh-TUI)).
 
 ## License and acknowledgments
 
 This project is licensed under [AGPL-3.0](LICENSE). `sdk/` and `examples/` remain **MIT**. Third-party code and assets retain the terms stated in their own notices.
 
+- [DSH Go (`ccch1mneyyy/dsh-Go`)](https://github.com/ccch1mneyyy/dsh-Go): the upstream repository and full application base of `dsh-Su`.
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness): the agent DSH Go runs and connects to.
 - [DSH-TUI](https://github.com/ccch1mneyyy/dsh-TUI): home of the mascots, Deepy and Whale girl.
 
@@ -358,4 +371,4 @@ The DSH Go name, logo and mascots (Deepy and Whale girl) are not covered by the 
 
 <br>
 
-<p align="center"><sub>DSH Go is an unofficial client made by the community. It is not affiliated with or endorsed by DeepSeek. DeepSeek names and marks belong to their owners.</sub></p>
+<p align="center"><sub>dsh-Su is an unofficial client made by the community. It is not affiliated with or endorsed by DeepSeek. DeepSeek names and marks belong to their owners.</sub></p>

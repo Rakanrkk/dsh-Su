@@ -40,7 +40,8 @@ from build_number import MAX_VERSION_CODE, decode
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FLAVORS = ("arm64", "x64")
 FLAVOR_ABI = {"arm64": "arm64-v8a", "x64": "x86_64"}
-REPO = "ccch1mneyyy/dsh-go"
+REPO = "Rakanrkk/dsh-Su"
+ROOT_APPLICATION_ID = "io.github.rakanrkk.dsh_su"
 VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+(\d+))?$")
 BADGING_RE = re.compile(r"^package: .*?\bversionCode='(\d*)' versionName='([^']*)'", re.MULTILINE)
 CACHE = pathlib.Path.home() / ".cache" / "dshgo-release" / "apk"
@@ -57,6 +58,26 @@ def check_abis(flavor: str, entries: list[str]) -> None:
     abis = {name.split("/")[1] for name in entries if name.startswith("lib/") and name.endswith(".so")}
     if abis != {FLAVOR_ABI[flavor]}:
         raise ReleaseError(f"{flavor} APK has native libraries for {sorted(abis)}, expected only {FLAVOR_ABI[flavor]}")
+
+
+def check_root_runtime(aapt2: str, flavor: str, path: pathlib.Path) -> None:
+    """The package is dsh-Su and its Dart code uses the fork update repo injected
+    by tooling/build-root-apk.sh; this keeps an ordinary DSH Go APK off this feed."""
+    out = subprocess.run([aapt2, "dump", "badging", str(path)], capture_output=True, text=True).stdout
+    if f"name={chr(39)}{ROOT_APPLICATION_ID}{chr(39)}" not in out:
+        raise ReleaseError(f"{path}: expected dsh-Su package {ROOT_APPLICATION_ID}; build with tooling/build-root-apk.sh")
+    with zipfile.ZipFile(path) as apk:
+        libapp = apk.read(f"lib/{FLAVOR_ABI[flavor]}/libapp.so")
+    if b"Rakanrkk/dsh-Su" not in libapp:
+        raise ReleaseError(f"{path}: lacks --dart-define=DSH_UPDATE_REPO=Rakanrkk/dsh-Su; build with tooling/build-root-apk.sh")
+
+
+def check_source_apks(aapt2: str, sources: dict[str, pathlib.Path]) -> None:
+    """Check each supplied APK's package, compiled update repository, and ABI."""
+    for flavor, path in sources.items():
+        with zipfile.ZipFile(path) as apk:
+            check_abis(flavor, apk.namelist())
+        check_root_runtime(aapt2, flavor, path)
 
 
 def pubspec_version() -> str:
@@ -251,9 +272,8 @@ def main() -> None:
         sys.exit("aapt2 not found (Android SDK build-tools): it reads versionName and versionCode from the APKs")
     try:
         build = release_build(name, expected, {flavor: apk_version(aapt2, path) for flavor, path in sources.items()})
-        for flavor, path in sources.items():
-            with zipfile.ZipFile(path) as apk:
-                check_abis(flavor, apk.namelist())
+        check_source_apks(aapt2, sources)
+        for path in sources.values():
             check_apk_jni(path)
     except (ReleaseError, ApkJniError) as e:
         sys.exit(str(e))
@@ -293,7 +313,7 @@ def main() -> None:
         "schema": 1,
         "version": f"{name}+{build}",
         "tag": tag,
-        "title": f"DSH Go {name}",
+        "title": f"DSH SU {name}",
         "publishedAt": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "notes": args.notes.read_text(encoding="utf-8").strip() if args.notes else "",
         "page": f"https://github.com/{REPO}/releases/tag/{tag}",
@@ -307,13 +327,14 @@ def main() -> None:
         built = f"{decode(build):%Y-%m-%d %H:%M} UTC+8"
     except ValueError:
         built = "custom build number"
-    print(f"DSH Go {name}+{build} ({built})")
+    print(f"DSH SU {name}+{build} ({built})")
     print(f"{args.out}:")
     for line in sums:
         print("  " + line)
     print("  update.json")
     notes = f" --notes-file {args.notes}" if args.notes else ""
-    print(f"\ngh release create {tag} {args.out}/* --repo {REPO} --title 'DSH Go {name}'{notes}")
+    flags = " --verify-tag" + (" --prerelease" if "-" in name else "")
+    print(f"\ngh release create {tag} {args.out}/* --repo {REPO} --title 'DSH SU {name}'{flags}{notes}")
 
 
 if __name__ == "__main__":

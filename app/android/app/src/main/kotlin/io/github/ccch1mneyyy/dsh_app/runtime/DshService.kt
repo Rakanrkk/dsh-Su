@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
@@ -33,6 +34,7 @@ class DshService : Service() {
     private var installSink: RuntimeController.EventSink? = null
     private var installPercent = -1
     private var installUpgrade = false
+    private val installation = InstallServiceLifecycle()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -42,39 +44,52 @@ class DshService : Service() {
             ACTION_INSTALL -> {
                 protection.detach(this)
                 controller.clearServiceRecovery()
-                // First unpack or an upgrade: keep the process (and the CPU) up until it is done.
-                ensureChannel(this)
-                installUpgrade = intent.getBooleanExtra("upgrade", false)
-                installPercent = -1
-                // The last unpack's "ready" / "stopped" is old news now.
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(INSTALL_ALERT_ID)
-                foreground(buildInstallNotification(this, installUpgrade, installPercent))
-                acquireWakeLock()
-                if (installSink == null) {
-                    val sink = RuntimeController.EventSink { event ->
-                        if (event["type"] == "progress") {
-                            val done = (event["done"] as? Number)?.toLong() ?: 0L
-                            val total = (event["total"] as? Number)?.toLong() ?: 0L
-                            val percent = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else -1
-                            if (percent != installPercent) {
-                                installPercent = percent
-                                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                                nm.notify(NOTIFICATION_ID, buildInstallNotification(this, installUpgrade, percent))
+                val ticket = intent.getLongExtra(EXTRA_TICKET, 0L)
+                if (!controller.acceptService(ticket, install = true)) {
+                    rejectStaleStart(startId)
+                    return START_NOT_STICKY
+                }
+                installation.begin(ticket, foreground = {
+                    // First unpack or an upgrade: keep the process (and the CPU) up until it is done.
+                    ensureChannel(this)
+                    installUpgrade = intent.getBooleanExtra("upgrade", false)
+                    installPercent = -1
+                    // The last unpack's "ready" / "stopped" is old news now.
+                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(INSTALL_ALERT_ID)
+                    foreground(buildInstallNotification(this, installUpgrade, installPercent))
+                    acquireWakeLock()
+                    if (installSink == null) {
+                        val sink = RuntimeController.EventSink { event ->
+                            if (event["type"] == "progress") {
+                                val done = (event["done"] as? Number)?.toLong() ?: 0L
+                                val total = (event["total"] as? Number)?.toLong() ?: 0L
+                                val percent = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else -1
+                                if (percent != installPercent) {
+                                    installPercent = percent
+                                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                                    nm.notify(NOTIFICATION_ID, buildInstallNotification(this, installUpgrade, percent))
+                                }
                             }
                         }
+                        installSink = sink
+                        controller.addSink(sink)
                     }
-                    installSink = sink
-                    controller.addSink(sink)
-                }
+                }, ready = { controller.installServiceReady(ticket) })
+                return START_NOT_STICKY
             }
             ACTION_INSTALL_DONE -> {
-                installSink?.let { controller.removeSink(it) }
-                installSink = null
-                if (controller.phase != RuntimeController.Phase.STARTING && controller.phase != RuntimeController.Phase.RUNNING) {
-                    running = false
-                    stopForegroundCompat()
+                val finished = installation.finish(intent.getLongExtra(EXTRA_TICKET, 0L)) {
+                    installSink?.let { controller.removeSink(it) }
+                    installSink = null
+                    if (controller.phase != RuntimeController.Phase.STARTING && controller.phase != RuntimeController.Phase.RUNNING) {
+                        running = false
+                        stopForegroundCompat()
+                        stopSelf(startId)
+                    }
+                    postInstallAlert(this, intent.getBooleanExtra(EXTRA_INSTALL_OK, true))
                 }
-                postInstallAlert(this, intent.getBooleanExtra(EXTRA_INSTALL_OK, true))
+                if (!finished) rejectStaleStart(startId)
+                return START_NOT_STICKY
             }
             ACTION_PHONE_STOP -> {
                 // 「停止操作」 on the notification: stop the task it was shown for, keep the engine.
@@ -99,17 +114,20 @@ class DshService : Service() {
                 }
             }
             ACTION_STOP -> {
-                if (controller.phase != RuntimeController.Phase.INSTALLING) {
-                    val expected = if (intent.hasExtra(EXTRA_STOP_GENERATION))
-                        intent.getIntExtra(EXTRA_STOP_GENERATION, -1) else null
-                    if (controller.stopProcess(expected, intent.getStringExtra(EXTRA_STOP_OWNER))) {
-                        protection.detach(this)
-                        running = false
-                        stopForegroundCompat()
-                    }
+                val requestId = intent.getLongExtra(EXTRA_STOP_REQUEST, 0L)
+                val expected = if (intent.hasExtra(EXTRA_STOP_GENERATION))
+                    intent.getIntExtra(EXTRA_STOP_GENERATION, -1) else null
+                if (!controller.stopProcess(requestId, expected, intent.getStringExtra(EXTRA_STOP_OWNER))) {
+                    return START_NOT_STICKY
                 }
+                if (stopSelfResult(startId)) {
+                    protection.detach(this)
+                    running = false
+                    stopForegroundCompat()
+                }
+                return START_NOT_STICKY
             }
-            ACTION_START, null -> if (controller.prepareServiceStart(recreated = intent == null)) {
+            ACTION_START, null -> if (acceptEngineStart(controller, intent, startId)) {
                 ensureChannel(this)
                 val notification = buildNotification(this, controller)
                 foreground(notification)
@@ -124,6 +142,19 @@ class DshService : Service() {
         // A newer accepted command may still be waiting for onStartCommand, including a no-op stop.
         if (!running && installSink == null) stopSelf(startId)
         return if (running && installSink == null && controller.canRecreateService()) START_STICKY else START_NOT_STICKY
+    }
+
+    /** A recreated service resumes from the recovery hint. A controller start must present its ticket. */
+    private fun acceptEngineStart(controller: RuntimeController, intent: Intent?, startId: Int): Boolean {
+        if (intent == null) return controller.prepareServiceStart(recreated = true)
+        val accepted = controller.acceptService(intent.getLongExtra(EXTRA_TICKET, 0L), install = false) &&
+            controller.prepareServiceStart(recreated = false)
+        if (!accepted) rejectStaleStart(startId)
+        return accepted
+    }
+
+    private fun rejectStaleStart(startId: Int) {
+        if (!running && !installation.hasActive) stopSelf(startId)
     }
 
     override fun onDestroy() {
@@ -221,8 +252,7 @@ class DshService : Service() {
         const val ACTION_PHONE_BACK = "io.github.ccch1mneyyy.dsh_app.PHONE_BACK"
         private const val PHONE_TASK_SCHEME = "dsh-phone-task"
         private const val EXTRA_PAUSE = "pause"
-        private const val EXTRA_STOP_GENERATION = "stopGeneration"
-        private const val EXTRA_STOP_OWNER = "stopOwner"
+        internal const val EXTRA_STOP_OWNER = "stopOwner"
 
         /** 停止操作 for exactly [taskId]. The id is the intent's data, so every task gets its own
          * PendingIntent: a newer task's button never rewrites the one still on screen. */
@@ -239,6 +269,12 @@ class DshService : Service() {
 
         /** With [ACTION_INSTALL_DONE]: the unpack finished (true) or stopped. */
         const val EXTRA_INSTALL_OK = "ok"
+        /** The one-shot ticket the controller stamped on install/start intents. */
+        const val EXTRA_TICKET = "ticket"
+        /** Identifies the MethodChannel stop request whose cleanup result must be returned. */
+        const val EXTRA_STOP_REQUEST = "stopRequest"
+        /** Prevents an old stop command from acting on a newer runtime generation. */
+        const val EXTRA_STOP_GENERATION = "stopGeneration"
         private const val CHANNEL_ID = "dsh-runtime"
         private const val NOTIFICATION_ID = 3080
         private const val ALERT_ID = 3081
@@ -253,6 +289,7 @@ class DshService : Service() {
 
         /** The unpack ended while the app was away: ready, or stopped (see [InstallAlert]). */
         private fun postInstallAlert(context: Context, ok: Boolean) {
+            if (BuildConfig.ROOT_RUNTIME && !io.github.ccch1mneyyy.dsh_app.notify.NotifyPostGate.ready(context)) return
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val alert = InstallAlert.choose(ok, MainActivity.inForeground, nm.areNotificationsEnabled()) ?: return
             nm.createNotificationChannel(

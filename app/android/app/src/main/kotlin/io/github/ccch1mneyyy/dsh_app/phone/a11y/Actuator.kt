@@ -100,9 +100,7 @@ internal class Actuator(private val service: AccessibilityService, private val o
      * time it is in flight.
      */
     fun gesture(description: GestureDescription, durationMs: Long, start: ((() -> Boolean) -> Boolean)? = null): Boolean {
-        overlay.setPassThrough(true)
-        try {
-            InjectGuard.mark(durationMs)
+        return withInjectionGuard(durationMs) {
             val latch = CountDownLatch(1)
             var completed = false
             val send = { service.dispatchGesture(description, object : AccessibilityService.GestureResultCallback() {
@@ -110,16 +108,29 @@ internal class Actuator(private val service: AccessibilityService, private val o
                 override fun onCancelled(gestureDescription: GestureDescription?) { latch.countDown() }
             }, gestureHandler) }
             val sent = if (start == null) send() else start(send)
-            if (!sent) return false
+            if (!sent) return@withInjectionGuard false
             try { latch.await(durationMs + 2_000, TimeUnit.MILLISECONDS) }
             catch (e: InterruptedException) {
                 if (start == null) throw e
                 // The main start may already have sent the gesture. Preserve unknown effect,
                 // never replay it or turn a cancelled callback wait into "not submitted".
                 Thread.currentThread().interrupt()
-                return false
+                return@withInjectionGuard false
             }
-            return completed
+            completed
+        }
+    }
+
+    /**
+     * Runs [body] while the overlay is untouchable and [InjectGuard] covers the injected
+     * input; finally restores both. Root-synthesized touches share this with a11y gestures
+     * so they cannot be caught by the app's own overlay.
+     */
+    fun <T> withInjectionGuard(durationMs: Long, body: () -> T): T {
+        overlay.setPassThrough(true)
+        return try {
+            InjectGuard.mark(durationMs)
+            body()
         } finally {
             InjectGuard.mark(0)
             overlay.setPassThrough(false)
@@ -152,21 +163,9 @@ internal class Actuator(private val service: AccessibilityService, private val o
                 return Outcome(ok, if (ok) Via.NODE else null)
             }
         }
-        // Keep clear of the status bar and the gesture-navigation strip at the bottom.
-        val area = bounds.intersect(Box(screen.left, screen.top + screen.height / 20, screen.right, screen.bottom - screen.height * 6 / 100))
-        if (area.isEmpty || area.height < 40 || area.width < 40) return Outcome(false, null)
-        val cx = area.centerX
-        val cy = area.centerY
-        val dy = area.height * 3 / 10
-        val dx = area.width * 3 / 10
+        val plan = scrollPlan(bounds, screen, direction) ?: return Outcome(false, null)
         val start: (() -> Boolean) -> Boolean = { send -> allowed() && send() }
-        val ok = when (direction) {
-            // DOWN = show what is below: the finger moves up.
-            PhoneAction.Direction.DOWN -> swipe(cx, cy + dy, cx, cy - dy, start = start)
-            PhoneAction.Direction.UP -> swipe(cx, cy - dy, cx, cy + dy, start = start)
-            PhoneAction.Direction.RIGHT -> swipe(cx + dx, cy, cx - dx, cy, start = start)
-            PhoneAction.Direction.LEFT -> swipe(cx - dx, cy, cx + dx, cy, start = start)
-        }
+        val ok = swipe(plan.sx, plan.sy, plan.ex, plan.ey, start = start)
         if (Thread.interrupted()) throw InterruptedException()
         return Outcome(ok, if (ok) Via.GESTURE else null)
     }
@@ -202,4 +201,25 @@ internal class Actuator(private val service: AccessibilityService, private val o
             PhoneAction.GlobalKey.NOTIFICATIONS -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
         },
     )
+
+    companion object {
+        data class SwipePlan(val sx: Int, val sy: Int, val ex: Int, val ey: Int)
+
+        fun scrollPlan(bounds: Box, screen: Box, direction: PhoneAction.Direction): SwipePlan? {
+            // Keep clear of the status bar and the gesture-navigation strip at the bottom.
+            val area = bounds.intersect(Box(screen.left, screen.top + screen.height / 20, screen.right, screen.bottom - screen.height * 6 / 100))
+            if (area.isEmpty || area.height < 40 || area.width < 40) return null
+            val cx = area.centerX
+            val cy = area.centerY
+            val dy = area.height * 3 / 10
+            val dx = area.width * 3 / 10
+            // DOWN = show what is below: the finger moves up.
+            return when (direction) {
+                PhoneAction.Direction.DOWN -> SwipePlan(cx, cy + dy, cx, cy - dy)
+                PhoneAction.Direction.UP -> SwipePlan(cx, cy - dy, cx, cy + dy)
+                PhoneAction.Direction.RIGHT -> SwipePlan(cx + dx, cy, cx - dx, cy)
+                PhoneAction.Direction.LEFT -> SwipePlan(cx - dx, cy, cx + dx, cy)
+            }
+        }
+    }
 }

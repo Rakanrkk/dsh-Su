@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.Settings
@@ -29,6 +30,21 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+
+/** Fixed Root system-operation seam; the app supplies the connected privileged channel. */
+fun interface RootSystemActions {
+    sealed class Request {
+        data class MainLaunch(val packageName: String) : Request()
+    }
+
+    sealed class Result {
+        data class Ok(val value: String? = null) : Result()
+        data class Failed(val reason: String) : Result()
+        data object Unavailable : Result()
+    }
+
+    fun execute(request: Request): Result
+}
 
 /** Whether one of this app's activities is resumed (the clipboard and background-start rules care). */
 object AppVisibility : Application.ActivityLifecycleCallbacks {
@@ -61,7 +77,11 @@ object AppVisibility : Application.ActivityLifecycleCallbacks {
 }
 
 /** System tools on Android: no permission beyond what the app already has, plus SET_ALARM (normal). */
-class SystemActions(private val app: Context) : SystemApi {
+class SystemActions(
+    private val app: Context,
+    private val rootRuntime: Boolean = BuildConfig.ROOT_RUNTIME,
+    private val rootSystem: RootSystemActions? = null,
+) : SystemApi {
     override fun calendarList(start: java.time.LocalDate, until: java.time.LocalDate, zone: java.time.ZoneId) =
         readCalendar(app, start, until, zone)
     private val pm: PackageManager = app.packageManager
@@ -289,6 +309,16 @@ class SystemActions(private val app: Context) : SystemApi {
         val native = plan as NativeLaunch
         // Core checks the current prepared target before dispatch. Stop can still revoke this start.
         if (!dispatch.commitStart()) throw InterruptedException(PhoneTasks.STOPPED_MESSAGE)
+        if (rootRuntime && !AppVisibility.visible && PhoneRegistry.mainDriver == null) {
+            val root = rootSystem
+            val target = native.packageName
+            if (root != null && !target.isNullOrEmpty() &&
+                root.execute(RootSystemActions.Request.MainLaunch(target)) == RootSystemActions.Result.Ok()) {
+                val attempted = AppStrings.get(app, R.string.phone_system_start_attempted, native.noticeWhat)
+                return SysResult(true, "$attempted（已由 Root 直接启动显式主屏目标。）", native.target)
+            }
+            return SysResult(false, "Root 主屏启动失败；「${native.noticeWhat}」没有执行，未改用后台屏。", native.target)
+        }
         try {
             app.startActivity(native.intent)
         } catch (_: RuntimeException) {

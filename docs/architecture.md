@@ -239,6 +239,8 @@ Android/iOS 后台执行的机制、系统回收恢复和三方方案取舍见 [
 
 > `dsh/runtime` 的方法/状态模型以 `app/lib/runtime/runtime_bridge.dart` 为准
 > （`RuntimeStatus`/`RuntimePhase`/事件类型都在那里；本文不再复制方法表）。
+> Root 构建的 `stop` 要等进程退出且 root 清理确认后才返回 `null`，未确认时返回错误 `stop_failed`。
+> `start` 接受请求后返回 `null`（`returnTicket` 为 true 时返回票据），当前阶段不允许启动时返回错误 `start_busy`。
 
 ### 3.6 iOS 原生层（Swift）
 

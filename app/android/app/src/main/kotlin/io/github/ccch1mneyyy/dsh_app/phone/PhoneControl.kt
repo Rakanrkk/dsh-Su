@@ -23,7 +23,9 @@ import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.notify.LiveActivity
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.A11yKeeper
+import io.github.ccch1mneyyy.dsh_app.BuildConfig
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.MlKitLocalOcr
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.RootMainInput
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.PhoneA11yService
 import io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundControl
 import io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundPreview
@@ -99,7 +101,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
     val tasks = PhoneTasks(clock = SystemClock::elapsedRealtime, idSource = taskIds::incrementAndGet)
     val log = ActionLog()
-    val system = SystemActions(app)
+    val system = SystemActions(app, rootSystem = RootSystemActions(::rootLaunch))
+
+    private fun rootLaunch(request: RootSystemActions.Request): RootSystemActions.Result = when (request) {
+        is RootSystemActions.Request.MainLaunch ->
+            if (background.mainLaunch(request.packageName)) RootSystemActions.Result.Ok()
+            else RootSystemActions.Result.Failed("Root 主屏启动失败；没有执行。")
+    }
     private val localizedUi = PhoneUiText { key, args ->
         when (key) {
             "phone_log_clipboard_write" -> return@PhoneUiText AppStrings.plural(app, R.plurals.phone_log_clipboard_write, args[0] as Int, *args.toTypedArray())
@@ -447,6 +455,22 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         PhoneRegistry.notificationGate = notificationGate
         PhoneRegistry.promptGate = prompts
         PhoneRegistry.controlListener = this
+        PhoneRegistry.rootMainInput = if (BuildConfig.ROOT_RUNTIME) {
+            RootMainInput { request ->
+                when {
+                    request.x != null && request.y != null ->
+                        background.mainInput(PhoneAction.TapXY(
+                            "s0", request.x, request.y,
+                            gesture = if (request.long) PhoneAction.CoordinateGesture.LONG else PhoneAction.CoordinateGesture.TAP,
+                        )).ok
+                    request.sx != null && request.sy != null && request.ex != null && request.ey != null ->
+                        background.sendMainSwipe(request.sx, request.sy, request.ex, request.ey).ok
+                    request.key != null ->
+                        background.mainInput(PhoneAction.Key("s0", request.key)).ok
+                    else -> false
+                }
+            }
+        } else null
         PhoneRegistry.unlocks = { policies().unlocks }
         // Never enter registry from a BackgroundControl callback's ownership monitor.
         background.onStatusChanged = { ticker.execute { sessions.backgroundCapacityChanged() } }
@@ -1021,12 +1045,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     /** Called only on ticker: complete sampling and revision assignment cannot interleave. */
     private fun captureStatus(): Map<String, Any?> {
         val value = linkedMapOf<String, Any?>(
+            "rootRuntime" to BuildConfig.ROOT_RUNTIME,
             "enabled" to isEnabled(),
             "bridgeListening" to bridge.listening,
             "a11y" to linkedMapOf("enabled" to a11yEnabledInSettings(), "serviceConnected" to (PhoneRegistry.mainDriver != null)),
             "overlay" to (PhoneRegistry.overlayGate != null),
             "notifications" to nm.areNotificationsEnabled(),
-            "confirmationNotifications" to notificationGate.available(),
+            "confirmationNotifications" to if (BuildConfig.ROOT_RUNTIME) notificationGate.readAvailable() else notificationGate.available(),
             "background" to backgroundStatus(),
             "a11yKeeper" to keeperStatus(),
             "task" to tasks.snapshot().toMap(),

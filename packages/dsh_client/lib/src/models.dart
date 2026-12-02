@@ -1971,7 +1971,10 @@ sealed class HostEvent extends DshEvent {
     final frame = asMapOrEmpty(json);
     switch (asString(frame['type'])) {
       case 'ready':
-        return HostReadyEvent(asString(frame['clientId']) ?? '', asString(asMap(frame['host'])?['home']) ?? '');
+        return HostReadyEvent(
+          asString(frame['clientId']) ?? '',
+          asString(asMap(frame['host'])?['home']) ?? '',
+        );
       case 'emit':
         return _emit(asString(frame['event']) ?? '', asListOrEmpty(frame['args']));
       case 'waterfall':

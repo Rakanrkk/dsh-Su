@@ -26,8 +26,8 @@ object GuestSetup {
 
     // l10n:keep agent prompt
     private val AGENTS_MD = ("""
-        |<!-- dsh-app:managed — 删除这一行后，DSH App 不再覆盖本文件 -->
-        |# 运行环境（DSH 手机版）
+        |<!-- dsh-app:managed — 删除这一行后，DSH SU 不再覆盖本文件 -->
+        |# 运行环境（DSH SU）
         |
         |- 你运行在 Android 手机上的 Ubuntu 24.04 环境里（proot，免 Root）。这里没有可用的沙箱后端（bubblewrap / Landlock 都不可用），`workspace-write` 沙箱模式一定会被拒绝。
 """ +
@@ -160,7 +160,12 @@ object GuestSetup {
         return file
     }
 
-    /** Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the marker. */
+    /**
+     * Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the
+     * marker. Returns false when a real failure (unreadable existing file, missing
+     * directory, unwritable target) prevented the write, so callers can surface it instead
+     * of claiming the guest briefing is in place; a user-owned file still returns true.
+     */
     fun writeAgentsMd(
         rootfs: File,
         phoneStorage: Boolean,
@@ -168,18 +173,35 @@ object GuestSetup {
         visualReplies: Boolean = true,
         directEngine: Boolean = false,
         nativeLocale: String = "zh-CN",
-    ) {
-        try {
+        rootRuntime: Boolean = false,
+    ): Boolean {
+        return try {
             val file = File(rootfs, "root/.dsh/AGENTS.md")
             val source = file.takeIf { it.isFile } ?: GuestFiles.resolve(
                 rootfs, "/root/.dsh/AGENTS.md", phoneRoot = PhoneStorage.GUEST_PATH,
             )
             val existing = source?.readText()
             if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-                existing?.startsWith(AGENTS_MARKER) != true) return
+                !Files.isSymbolicLink(file.toPath()) && !file.isFile) return false
+            if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                existing?.startsWith(AGENTS_MARKER) != true) return true
             val english = nativeLocale == "en"
             val instructions = if (english) AGENTS_MD_EN else AGENTS_MD
-            val environment = if (directEngine) {
+            val environment = if (rootRuntime) {
+                // l10n:keep agent prompt
+                instructions.replace(
+                    if (english) {
+                        "You are running in an Ubuntu 24.04 environment (proot, no root required) on an Android phone. There is no usable sandbox backend here (neither bubblewrap nor Landlock is available), and the `workspace-write` sandbox mode will always be rejected."
+                    } else {
+                        "你运行在 Android 手机上的 Ubuntu 24.04 环境里（proot，免 Root）。这里没有可用的沙箱后端（bubblewrap / Landlock 都不可用），`workspace-write` 沙箱模式一定会被拒绝。"
+                    },
+                    if (english) {
+                        "You are running in an Ubuntu 24.04 chroot on an Android phone. The engine and the bash, git, python, and apt processes it starts run as real root (UID 0). This Root build grants DSH SU its own Android permissions. Use the App's `mcp__phone__*` tools for phone actions. This environment's sandbox backends (bubblewrap / Landlock) are unverified, so `workspace-write` sandbox mode is not guaranteed."
+                    } else {
+                        "你运行在 Android 手机上的 Ubuntu 24.04 chroot 环境里，引擎和它启动的 bash / git / python / apt 都以真实 root（UID 0）运行。DSH SU 自身的 Android 权限由 Root 构建自动获得。手机操作请用 App 的 `mcp__phone__*` 工具。本环境的沙箱后端（bubblewrap / Landlock）未经验证，`workspace-write` 沙箱模式不保证可用。"
+                    },
+                )
+            } else if (directEngine) {
                 val directInstructions = if (english) {
                     instructions.replace(DIRECT_ENVIRONMENT_FROM_EN, DIRECT_ENVIRONMENT_TO_EN)
                 } else {
@@ -216,8 +238,11 @@ object GuestSetup {
             )
             file.parentFile?.mkdirs()
             // Resolve tawc tokens for reading only; atomic replacement keeps backups unchanged.
-            if (existing != text) SafeMode.writeAtomic(file.canonicalFile, text)
+            // Same content does not mean the file is still ours to manage.
+            if (existing != text || (file.exists() && !file.canWrite())) SafeMode.writeAtomic(file.canonicalFile, text)
+            true
         } catch (_: Exception) {
+            false
         }
     }
 
