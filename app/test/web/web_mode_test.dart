@@ -6,8 +6,10 @@
 // ignore_for_file: depend_on_referenced_packages
 
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/notify_state.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/state/ui_mode_state.dart';
@@ -22,6 +24,7 @@ import 'package:dsh_app/ui/web/web_home.dart';
 import 'package:dsh_app/ui/web/web_target.dart';
 import 'package:dsh_app/ui/web/web_view_page.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -103,6 +106,9 @@ Future<ProviderContainer> _pumpHome(
   _Window window, {
   String? session,
   DshWebTarget? initial,
+  String? operatingSystem,
+  HostRef? startHost,
+  DshWebAccess Function(Ref)? access,
 }) async {
   _useWindow(tester, window);
   _shares = _Native(tester, 'dsh/share', 'share');
@@ -114,12 +120,23 @@ Future<ProviderContainer> _pumpHome(
   });
   addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
   final harness = ChatHarness(session: session);
-  await tester.pumpWidget(
-    testApp(
-      WebHome(initial: initial),
-      overrides: [...harness.overrides, dshWebAccessProvider.overrideWithValue(SshDshWeb(_url, 'studio'))],
-    ),
-  );
+  final overrides = [
+    ...harness.overrides,
+    if (operatingSystem != null) operatingSystemProvider.overrideWithValue(operatingSystem),
+    dshWebAccessProvider.overrideWith(access ?? (_) => SshDshWeb(_url, 'studio')),
+  ];
+  if (startHost != null) {
+    await tester.pumpWidget(testApp(const SizedBox(), overrides: overrides));
+    final container = ProviderScope.containerOf(tester.element(find.byType(MaterialApp)));
+    container.read(activeHostProvider.notifier).select(startHost);
+    container.read(currentSessionProvider.notifier).select(session);
+  }
+  await tester.pumpWidget(testApp(WebHome(initial: initial), overrides: overrides));
+  if (find.byType(WebViewPage).evaluate().isNotEmpty) await _finishWebPage(tester);
+  return ProviderScope.containerOf(tester.element(find.byType(WebHome)));
+}
+
+Future<void> _finishWebPage(WidgetTester tester) async {
   // The WebView loads once it is set up and guarded.
   for (var i = 0; i < 20 && _page.loads.isEmpty; i++) {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
@@ -132,7 +149,6 @@ Future<ProviderContainer> _pumpHome(
     await tester.pump();
   }
   await pumpFrames(tester, 3);
-  return ProviderScope.containerOf(tester.element(find.byType(WebHome)));
 }
 
 Finder get _handle => find.byType(WebHandleButton);
@@ -207,6 +223,90 @@ void main() {
       expect(_opened(), contains(equals({'session': 's2'})));
     });
 
+    for (final first in [const HostRef.relay('remote'), const HostRef.ssh('studio')]) {
+      testWidgets('a queued conversation from ${first.kind.name} never opens on another host', (tester) async {
+        final container = await _pumpHome(
+          tester,
+          _windows.first,
+          startHost: first,
+          session: 'old-chat',
+          initial: const DshWebTarget(sessionId: 'old-chat'),
+          access: (ref) => ref.watch(activeHostProvider).isLocal
+              ? SshDshWeb(_url, 'destination')
+              : const NoDshWeb('No scriptable page yet'),
+        );
+        expect(_platform.controllers, isEmpty);
+        container.read(currentSessionProvider.notifier).select('old-notification');
+        await pumpFrames(tester, 2);
+        container.read(activeHostProvider.notifier).select(HostRef.local);
+        await tester.pump();
+        await _finishWebPage(tester);
+        expect(_opened(), isEmpty);
+        container.read(currentSessionProvider.notifier).select('new-host-chat');
+        await pumpFrames(tester, 2);
+        expect(_opened(), [
+          {'session': 'new-host-chat'},
+        ]);
+      });
+    }
+
+    testWidgets('a same-frame host round trip retires the old page and its pending session', (tester) async {
+      final container = await _pumpHome(tester, _windows.first);
+      final original = _page;
+      final sessions = container.read(currentSessionProvider.notifier);
+      final hosts = container.read(activeHostProvider.notifier);
+      sessions.select('retired-frame');
+      hosts.select(const HostRef.ssh('studio'));
+      hosts.select(HostRef.local);
+      sessions.select('latest-local');
+      original.post('DshAppState', jsonEncode({'session': 'stale-page-report'}));
+      expect(container.read(currentSessionProvider), 'latest-local');
+
+      await tester.pump();
+      await _finishWebPage(tester);
+      expect(_opened(), [
+        {'session': 'latest-local'},
+      ]);
+      expect(original.scripts.where((s) => s.startsWith('window.__dshAppOpen &&')), isEmpty);
+    });
+
+    testWidgets('an old loading page cannot flush navigation after the host leaves and returns', (tester) async {
+      final container = await _pumpHome(tester, _windows.first);
+      final original = _page;
+      original.start();
+      container.read(currentSessionProvider.notifier).select('old-loading');
+      await tester.pump(); // The frame hands the jump to the still-loading page.
+
+      final hosts = container.read(activeHostProvider.notifier);
+      hosts.select(const HostRef.ssh('studio'));
+      hosts.select(HostRef.local);
+      original.finish(); // The old WebView answers before Flutter rebuilds the host.
+      await tester.idle();
+      expect(original.scripts.where((s) => s.startsWith('window.__dshAppOpen &&')), isEmpty);
+      await tester.pump();
+      await _finishWebPage(tester);
+      expect(_opened(), isEmpty);
+    });
+
+    testWidgets('a session selected before the same host page is ready opens once', (tester) async {
+      var ready = false;
+      final container = await _pumpHome(
+        tester,
+        _windows.first,
+        startHost: const HostRef.ssh('studio'),
+        access: (_) => ready ? SshDshWeb(_url, 'studio') : const NoDshWeb('Still connecting'),
+      );
+      container.read(currentSessionProvider.notifier).select('waiting');
+      await pumpFrames(tester, 2);
+      ready = true;
+      container.invalidate(dshWebAccessProvider);
+      await tester.pump();
+      await _finishWebPage(tester);
+      expect(_opened(), [
+        {'session': 'waiting'},
+      ]);
+    });
+
     testWidgets('a notification tap opens its conversation in the page', (tester) async {
       final container = await _pumpHome(tester, _windows.first, session: 's1');
       // What a tap (system or banner) does: ChatAlertHost → chatAlertsProvider.
@@ -272,6 +372,94 @@ void main() {
     });
   });
 
+  group('compose reply ownership', () {
+    Future<List<Object?>> runPair(WidgetTester tester, {bool ios = true, bool lateFirst = false}) async {
+      debugDefaultTargetPlatformOverride = ios ? TargetPlatform.iOS : TargetPlatform.android;
+      try {
+        await _pumpHome(tester, _windows.first, operatingSystem: ios ? 'ios' : 'android');
+        for (final text in ['first ordinary draft', 'second ordinary draft']) {
+          await _shares.push({'text': text, 'files': <Object>[], 'skipped': <Object>[]});
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+          await pumpFrames(tester, 3);
+          if (lateFirst && text == 'first ordinary draft') {
+            await tester.pump(const Duration(seconds: 31));
+            await pumpFrames(tester, 3);
+          }
+        }
+        expect(_composeCalls().length, 2);
+        const prefix = 'window.__dshAppCompose && window.__dshAppCompose(';
+        final drafts = [for (final s in _composeCalls()) jsonDecode(s.substring(prefix.length, s.length - 2))];
+        final output = await tester.runAsync(
+          () => Process.run('node', [
+            'test/web/support/compose_pair_harness.mjs',
+            'assets/web/dsh_web_open.js',
+            jsonEncode(drafts),
+          ]),
+        );
+        expect(output!.exitCode, 0, reason: output.stderr.toString());
+        final actualJS = jsonDecode(output.stdout.toString()) as Map<String, dynamic>;
+        final replies = actualJS['messages'] as List;
+        for (final reply in lateFirst ? replies.take(1) : replies) {
+          _page.post('DshAppCompose', jsonEncode(reply));
+          await pumpFrames(tester, 2);
+        }
+        // With lateFirst, A timed out before B began; its success arrives late.
+        // B's response is deliberately withheld to exercise its own timeout.
+        await tester.pump(const Duration(seconds: 31));
+        await pumpFrames(tester, 3);
+        final copied = <Object?>[
+          for (final c in _platformCalls.where((c) => c.method == 'Clipboard.setData')) (c.arguments as Map)['text'],
+        ];
+        debugPrint(jsonEncode({'js': actualJS, 'lateFirst': lateFirst, 'copied': copied}));
+        return copied;
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(milliseconds: 500));
+        debugDefaultTargetPlatformOverride = null;
+      }
+    }
+
+    testWidgets('iOS two ordinary successful pastes do not falsely time out', (tester) async {
+      expect(await runPair(tester), isEmpty);
+    });
+
+    testWidgets('iOS late reply cannot acknowledge the next unanswered paste', (tester) async {
+      expect(await runPair(tester, lateFirst: true), ['first ordinary draft', 'second ordinary draft']);
+    });
+
+    testWidgets('Android keeps its existing uncorrelated reply contract', (tester) async {
+      expect(await runPair(tester, ios: false), ['first ordinary draft']);
+    });
+  });
+
+  for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
+    testWidgets('composer attachment receipt option $platform', (tester) async {
+      debugDefaultTargetPlatformOverride = platform;
+      try {
+        await _pumpHome(tester, _windows.first);
+        await _shares.push({'text': 'ordinary receipt control', 'files': <Object>[], 'skipped': <Object>[]});
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await pumpFrames(tester, 3);
+        final script = _composeCalls().single;
+        final draft = jsonDecode(script.substring(script.indexOf('({') + 1, script.lastIndexOf(');'))) as Map;
+        expect(draft['text'], 'ordinary receipt control');
+        expect(draft.containsKey('composerAttachmentCount'), platform == TargetPlatform.iOS);
+        if (platform == TargetPlatform.iOS) expect(draft['composerAttachmentCount'], isTrue);
+        expect(draft.containsKey('requireOpenedTarget'), platform == TargetPlatform.iOS);
+        if (platform == TargetPlatform.iOS) expect(draft['requireOpenedTarget'], isTrue);
+        _page.post('DshAppCompose', jsonEncode({'text': true, 'files': 0, 'requestId': ?draft['requestId']}));
+        await pumpFrames(tester, 2);
+        expect(find.byType(SnackBar), findsNothing);
+        expect(draft.containsKey('guardTextFallback'), platform == TargetPlatform.iOS);
+        if (platform == TargetPlatform.iOS) expect(draft['guardTextFallback'], isTrue);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(milliseconds: 500));
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  }
+
   group('the rest of the phone lands in the page', () {
     testWidgets('a shared text goes into a new conversation\'s composer', (tester) async {
       await _pumpHome(tester, _windows.first, session: 's1');
@@ -295,6 +483,27 @@ void main() {
       final copied = _platformCalls.where((c) => c.method == 'Clipboard.setData').single;
       expect((copied.arguments as Map)['text'], '一段分享');
       expect(find.text('文字已复制，粘贴到输入框即可'), findsOneWidget);
+    });
+
+    testWidgets('a pet screenshot reaches the web composer as an unsent image', (tester) async {
+      final slot = Directory.systemTemp.createTempSync('dsh-web-screenshot');
+      addTearDown(() {
+        if (slot.existsSync()) slot.deleteSync(recursive: true);
+      });
+      final image = File('${slot.path}/screenshot.png')..writeAsBytesSync(tinyPng);
+      await _pumpHome(tester, _windows.first, session: 's1');
+      await _entries.push({'kind': 'screenshot', 'path': image.path});
+      for (var i = 0; i < 40 && _composeCalls().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await pumpFrames(tester, 2);
+      }
+
+      expect(_opened().last, {'newSession': true});
+      expect(_composeCalls().single, contains('"name":"screenshot.png"'));
+      expect(_composeCalls().single, contains('"type":"image/png"'));
+      expect(image.existsSync(), isFalse);
+      _page.post('DshAppCompose', jsonEncode({'text': true, 'files': 1}));
+      await pumpFrames(tester, 2);
     });
 
     testWidgets('launcher: 新对话 starts one in the page; a recent conversation opens there', (tester) async {

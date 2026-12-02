@@ -75,7 +75,8 @@ class RootFilesFailureTest {
             file.parentFile.mkdirs()
             file.writeText("HTTP_PROXY=http://proxy:1\n")
             val moved = SafeMode.moveAside(root, listOf(SafeMode.MOVABLE[2]), "20260101-000000")
-            assertEquals(listOf(SafeMode.MOVABLE[2] to "/root/.env.off-20260101-000000"), moved)
+            assertEquals(listOf(SafeMode.MOVABLE[2] to "/root/.env.off-20260101-000000"), moved.moved)
+            assertNull(moved.failure)
             assertFalse(file.exists())
         } finally { root.deleteRecursively() }
     }

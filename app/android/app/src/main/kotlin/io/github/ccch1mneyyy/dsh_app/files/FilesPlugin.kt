@@ -33,6 +33,9 @@ import io.github.ccch1mneyyy.dsh_app.runtime.RootShellSelector
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import kotlin.concurrent.thread
 
@@ -43,9 +46,9 @@ import kotlin.concurrent.thread
  * - `resolveGuest {path}` → host path of a local-engine file, or null. A
  *   Root build copies a Root-only file into the app cache first; ordinary
  *   builds keep the original app-uid behavior and permission flow.
- * - `listOutputs {depth}` → `[{path, bytes, modified}]` under `/sdcard/Download/DSH-Go`, then
- *   the old `/sdcard/Download/DSH` (guest paths; Root can list them without
- *   Android shared-storage permission).
+ * - `listOutputs {depth}` → up to 500 most recently modified `[{path, bytes, modified}]` from
+ *   `/sdcard/Download/DSH-Go` and the old `/sdcard/Download/DSH`
+ *   (guest paths; empty without phone storage, or via Root without that permission).
  * - `open {path, mime, name, chooser}` → ACTION_VIEW through this app's FileProvider.
  * - `saveToDownloads {path, name, mime}` → shown location (`Download/DSH-Go/x.pdf`);
  *   ordinary storage is used first, live Root is the fallback.
@@ -315,7 +318,9 @@ class FilesPlugin() : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         try {
             resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
                 ?: throw IOException("cannot write $uri")
-            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            if (resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) <= 0) {
+                throw IOException("cannot publish file")
+            }
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
             throw e
@@ -349,7 +354,6 @@ class FilesPlugin() : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         fun walk(dir: File, level: Int) {
             val children = dir.listFiles() ?: return
             for (child in children.sortedBy { it.name }) {
-                if (out.size >= MAX_OUTPUTS) return
                 if (child.name.startsWith(".")) continue
                 if (child.isDirectory) {
                     if (level < depth) walk(child, level + 1)
@@ -364,7 +368,7 @@ class FilesPlugin() : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         }
         // The old folder too: earlier chats' files, and a user's own AGENTS.md that still names it.
         for (folder in listOf(SUBDIR, LEGACY_SUBDIR)) walk(File(hostRoot, "${Environment.DIRECTORY_DOWNLOADS}/$folder"), 1)
-        return out
+        return out.sortedByDescending { it["modified"] as Long }.take(MAX_OUTPUTS)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -526,12 +530,27 @@ class FilesPlugin() : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         }
 
         /** Stable per-source copies: another source cannot replace an already shared URI. */
-        internal fun copyForOpen(file: File, root: File, name: String): File {
+        internal fun copyForOpen(
+            file: File,
+            root: File,
+            name: String,
+            copy: (File, File) -> Unit = { from, to -> from.copyTo(to, overwrite = true) },
+        ): File {
             val source = file.canonicalFile
             val key = MessageDigest.getInstance("SHA-256")
                 .digest(source.path.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
             val target = File(File(root, key), safeName(name))
-            return source.copyTo(target, overwrite = true)
+            val directory = target.parentFile!!
+            directory.mkdirs()
+            val temporary = File.createTempFile(".open-", ".part", directory)
+            try {
+                copy(source, temporary)
+                // An older URI stays readable until its complete replacement is ready.
+                Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                return target
+            } finally {
+                temporary.delete()
+            }
         }
 
         /** [name] in [dir], or `name (2).ext`, `name (3).ext`… when taken. */

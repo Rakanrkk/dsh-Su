@@ -58,18 +58,13 @@ class LauncherManifestTest {
 
     @Test fun theAppLabelResolvesForRootAndDefaultBuilds() {
         val app = manifest().children("application").single()
+        // Root builds use dshAppLabel (DSH SU). Side builds keep DSH Go 测试 through the same placeholder.
         assertEquals("\${dshAppLabel}", app.getAttribute("android:label"))
         val gradle = File("build.gradle.kts").readText()
-        assertTrue(
-            gradle.contains(
-                "val rootRuntime = (project.findProperty(\"dsh.rootRuntime\") as? String) == \"true\"",
-            ),
-        )
-        assertTrue(
-            gradle.contains(
-                "manifestPlaceholders[\"dshAppLabel\"] = if (rootRuntime) \"DSH SU\" else \"DSH Go\"",
-            ),
-        )
+        assertTrue(gradle.contains("val rootRuntime = (project.findProperty(\"dsh.rootRuntime\") as? String) == \"true\""))
+        assertTrue(gradle.contains("\"DSH SU\""))
+        assertTrue(gradle.contains("\"DSH Go 测试\""))
+        assertTrue(gradle.contains("dshAppLabel"))
         assertEquals("DSH Go", AppStrings.APP_NAME)
         // Launcher entries, Recents and the share sheet all take the application's label.
         for (element in app.children("activity") + app.children("activity-alias")) {

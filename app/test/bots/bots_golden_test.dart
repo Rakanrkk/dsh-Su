@@ -24,7 +24,7 @@ import 'support.dart';
 void goldenBots(
   String name,
   Widget Function() home, {
-  required FakeDsBotTransport Function(DateTime sampleAt) transport,
+  required FakeDsBotTransport Function() transport,
   Future<void> Function(WidgetTester tester, FakeDsBotTransport transport)? before,
   double height = 844,
   List<Override> extra = const [],
@@ -32,6 +32,7 @@ void goldenBots(
   for (final brightness in Brightness.values) {
     final mode = brightness == Brightness.dark ? 'dark' : 'light';
     testWidgets('$name ($mode)', (tester) async {
+      useBotGoldenClock();
       SharedPreferences.setMockInitialValues({});
       await tester.runAsync(loadGoldenFonts);
       tester.view.devicePixelRatio = 2;
@@ -39,7 +40,7 @@ void goldenBots(
       tester.view.padding = const FakeViewPadding(top: 32 * 2, bottom: 24 * 2);
       tester.view.viewPadding = const FakeViewPadding(top: 32 * 2, bottom: 24 * 2);
       addTearDown(tester.view.reset);
-      final fake = transport(goldenSampleAt);
+      final fake = transport();
       await tester.pumpWidget(
         goldenApp(home: home(), brightness: brightness, overrides: [...dsBotOverrides(fake), ...extra]),
       );
@@ -65,18 +66,14 @@ Map<String, Object?> notice(int seq, String kind, String text, {String? roomId})
   'title': roomId == null ? null : '发布会',
   'text': text,
   // Today at a fixed clock time, so the row's time reads the same on every run.
-  'time': _today(9, 40 + seq).millisecondsSinceEpoch,
+  'time': todayAt(9, 40 + seq).millisecondsSinceEpoch,
 };
-
-DateTime _today(int hour, int minute) {
-  return todayAt(hour, minute, sampleAt: goldenSampleAt);
-}
 
 void main() {
   goldenBots(
     'bots_home',
     () => const BotsPage(),
-    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
+    transport: FakeDsBotTransport.new,
     before: (tester, fake) async {
       fake
         ..emit('notice', notice(1, 'message', '海报文案我今晚给出，先发你一版提纲。'))
@@ -89,17 +86,15 @@ void main() {
   goldenBots(
     'bots_home_install',
     () => const BotsPage(),
-    transport: (sampleAt) =>
-        FakeDsBotTransport(sampleAt: sampleAt)..handlers['hello'] = (_) => throw const DshHttpException(404, 'missing'),
+    transport: () => FakeDsBotTransport()..handlers['hello'] = (_) => throw const DshHttpException(404, 'missing'),
   );
 
   goldenBots(
     'bot_chat',
     () => const BotChatPage(botId: 'm1'),
-    transport: (sampleAt) => FakeDsBotTransport(
+    transport: () => FakeDsBotTransport(
       team: sampleTeam(
         working: false,
-        sampleAt: sampleAt,
         questions: {
           'm1c': {
             'id': 'q1',
@@ -111,14 +106,13 @@ void main() {
           },
         },
       ),
-      sampleAt: sampleAt,
     ),
   );
 
   goldenBots(
     'room_chat_mention',
     () => const RoomChatPage(roomId: 'r1'),
-    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt)
+    transport: () => FakeDsBotTransport()
       ..roomRunning = true
       ..roomSpeaking = 'b3',
     before: (tester, fake) async {
@@ -127,31 +121,21 @@ void main() {
     },
   );
 
-  goldenBots(
-    'bot_details',
-    () => const BotDetailsPage(botId: 'm1'),
-    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
-    height: 1500,
-  );
+  goldenBots('bot_details', () => const BotDetailsPage(botId: 'm1'), transport: FakeDsBotTransport.new, height: 1500);
 
   goldenBots(
     'room_details',
     () => const RoomDetailsPage(roomId: 'r1'),
-    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
+    transport: FakeDsBotTransport.new,
     height: 1300,
   );
 
-  goldenBots(
-    'new_bot',
-    () => const NewBotPage(),
-    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
-    height: 980,
-  );
+  goldenBots('new_bot', () => const NewBotPage(), transport: FakeDsBotTransport.new, height: 980);
 
   goldenBots(
     'new_room_sheet',
     () => const _SheetHost(),
-    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
+    transport: FakeDsBotTransport.new,
     before: (tester, fake) async {
       await tester.tap(find.text('open'));
       for (var i = 0; i < 8; i++) {

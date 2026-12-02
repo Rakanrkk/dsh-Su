@@ -3,12 +3,15 @@
 // itself is built by pure functions (and tested as such).
 //
 //   dsh-go-diagnostics-20261024-153012.zip
-//   ├── summary.json   app and DSH versions, device, Android, runtime manifest,
-//   │                  engine state, connection kind
-//   ├── settings.json  app settings, secrets reduced to "set or not"
-//   ├── crash.json     the last crash classification (when there is one)
-//   ├── engine.log     recent engine output
-//   └── failure.log    output around the last failure (when there is one)
+//   ├── summary.json       app and DSH versions, device, Android, runtime
+//   │                      manifest, engine state, connection kind
+//   ├── settings.json      app settings, secrets reduced to "set or not"
+//   ├── system-ime.json    input-method evidence, only when the person agreed
+//   ├── crash.json         the last crash classification (when there is one)
+//   ├── app-evidence.json  bounded failure evidence the native side kept
+//   ├── engine.log         recent engine output
+//   ├── failure.log        output around the last failure (when there is one)
+//   └── app-errors.json    the app's own error log (when there are errors)
 //
 // Every string goes through `redactDiagnostics` on the way in.
 
@@ -29,6 +32,8 @@ import '../state/voice_settings.dart';
 import 'diagnostics_channel.dart';
 import 'app_error_log.dart';
 import 'redact.dart';
+import 'system_ime_diagnostics.dart';
+import 'system_ime_evidence.dart';
 import 'zip_writer.dart';
 
 /// Most engine log lines a bundle carries (the native in-memory log's size).
@@ -48,6 +53,7 @@ class DiagnosticsSnapshot {
     this.engineLog = const [],
     this.failureLog = const [],
     this.appErrors = const [],
+    this.systemIme,
   });
 
   final DateTime at;
@@ -66,6 +72,9 @@ class DiagnosticsSnapshot {
   final List<String> engineLog;
   final List<String> failureLog;
   final List<AppErrorRecord> appErrors;
+
+  /// Only a deliberate manual publication/export includes retained opt-in evidence.
+  final SystemImeEvidence? systemIme;
 }
 
 abstract final class DiagnosticsBundle {
@@ -114,6 +123,7 @@ abstract final class DiagnosticsBundle {
       'connection': s.connection,
       'performance': s.performance,
       'voice': {...voiceDiagnosticsFacts(s.native.voice), 'mode': s.voiceMode.name},
+      'evidence': diagnosticEvidenceFacts(s.native.evidence),
     };
   }
 
@@ -173,7 +183,9 @@ abstract final class DiagnosticsBundle {
     return [
       jsonFile('summary.json', summary(s)),
       jsonFile('settings.json', settingsSummary(s.settings)),
+      if (s.systemIme case final evidence?) jsonFile('system-ime.json', evidence.toJson()),
       if (crash != null) jsonFile('crash.json', crash),
+      if (s.native.evidence.isNotEmpty) jsonFile('app-evidence.json', diagnosticEvidenceFacts(s.native.evidence)),
       if (s.engineLog.isNotEmpty) text('engine.log', log(s.engineLog)),
       if (s.failureLog.isNotEmpty) text('failure.log', log(s.failureLog)),
       if (s.appErrors.isNotEmpty) jsonFile('app-errors.json', s.appErrors.map((error) => error.toJson()).toList()),
@@ -185,12 +197,13 @@ abstract final class DiagnosticsBundle {
 
 /// Reads a [DiagnosticsSnapshot] from the app's state and Android. Every
 /// source is optional: a part that can't be read is left out.
-Future<DiagnosticsSnapshot> collectDiagnostics(Ref ref, DateTime at) async {
+Future<DiagnosticsSnapshot> collectDiagnostics(Ref ref, DateTime at, {bool includeSystemIme = false}) async {
   final runtime = ref.read(localRuntimeProvider);
   final logs = ref.read(localRuntimeLogsProvider);
   final settings = ref.read(settingsProvider);
   final bridge = ref.read(runtimeBridgeProvider);
   final channel = ref.read(diagnosticsChannelProvider);
+  final systemIme = includeSystemIme ? ref.read(systemImeDiagnosticsProvider) : null;
   const wait = Duration(seconds: 5);
 
   Future<T> attempt<T>(Future<T> Function() read, T fallback) async {
@@ -227,5 +240,6 @@ Future<DiagnosticsSnapshot> collectDiagnostics(Ref ref, DateTime at) async {
     engineLog: engineLog,
     failureLog: failureLog,
     appErrors: appErrorLog.snapshot(),
+    systemIme: systemIme?.evidence,
   );
 }

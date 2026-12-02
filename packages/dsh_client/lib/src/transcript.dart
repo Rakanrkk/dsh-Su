@@ -56,6 +56,8 @@ final class AssistantChatItem extends ChatItem {
     this.time,
     this.streaming = false,
     this.interrupted = false,
+    this.isFinalAnswer = false,
+    this.screenLine = false,
     this.usage,
     this.model,
     this.rowKey,
@@ -76,6 +78,12 @@ final class AssistantChatItem extends ChatItem {
 
   /// The turn was cancelled mid-stream; [text] is the delivered prefix.
   final bool interrupted;
+
+  /// The committed message contains explicitly marked final-answer text.
+  final bool isFinalAnswer;
+
+  /// An already spoken companion screen line committed without another model request.
+  final bool screenLine;
   final TokenUsage? usage;
   final String? model;
 
@@ -109,6 +117,7 @@ final class ToolChatItem extends ChatItem {
     required this.arguments,
     required this.status,
     this.seq,
+    this.phoneRunId,
     this.resultParts = const [],
     this.failure,
     this.approvalOutcome,
@@ -123,6 +132,7 @@ final class ToolChatItem extends ChatItem {
   final String arguments;
   final ToolStatus status;
   final int? seq;
+  final String? phoneRunId;
   final List<Part> resultParts;
   final ToolFailure? failure;
   final ApprovalOutcome? approvalOutcome;
@@ -134,7 +144,7 @@ final class ToolChatItem extends ChatItem {
   String get resultText => resultParts.whereType<TextPart>().map((p) => p.text).join();
 
   @override
-  String get key => 't$callId';
+  String get key => name == 'mcp__phone__task' && seq != null ? 'phone-call:$seq:$callId' : 't$callId';
 }
 
 /// Turn-level notices: errors, cancellation, retries, max-tokens.
@@ -164,6 +174,8 @@ class ChatTranscript {
   final Map<String, UserQuestionRequest> _questions = {};
   Map<String, List<Message>> _inbox = const {'next-turn': [], 'next-step': []};
   List<ChatItem>? _durable;
+  // The live projection also stays stable until its durable base or drafts change.
+  List<ChatItem>? _items;
   _DurableFold? _durableFold;
   final List<SessionLogEvent> _durableTail = [];
   bool? _derivedRunning;
@@ -214,6 +226,9 @@ class ChatTranscript {
   }
 
   Iterable<SessionLogEvent> get events => _log.values;
+
+  /// Loaded events at or after [seq], in sequence order.
+  Iterable<SessionLogEvent> eventsFrom(int seq) => _traceEventsAfter(seq - 1);
 
   /// Where each loaded turn's time went ([traceTurns] over the merged log).
   /// Finished turns keep their [TurnTrace] instance across later events.
@@ -272,26 +287,37 @@ class ChatTranscript {
         if (appended is TurnEndedEvent) _derivedRunning = false;
       }
     }
-    _durable = null;
+    // An appended event the fold ignores (turn start, usage, model, title…)
+    // keeps the built items, and the list: nothing shown changed.
+    if (appended == null || _DurableFold.folds(appended, showSyntheticUserMessages)) {
+      _durable = null;
+      _items = null;
+    }
     if (_traces case final traces?) _previousTraces = traces;
     _traces = null;
     // Only these appended events change the two projections. Snapshots,
     // history and replacements still invalidate both through appended == null.
     if (appended == null || appended is TodoWriteEvent || appended is TurnStartedEvent) _todos = null;
-    if (appended == null || appended.type == 'goal/change' || appended.type == 'user/message') _goal = null;
+    if (appended == null ||
+        appended.type == 'goal/change' ||
+        (appended.type == 'user/message' && asMap(appended.data['source'])?['kind'] == 'goal')) {
+      _goal = null;
+    }
   }
 
   List<ChatItem> get items {
     final durable = _durable ??= _build();
     if (_drafts.isEmpty) return durable;
+    if (_items case final cached?) return cached;
     // A draft shares its step's row key with the message it commits to; keys stay unique when a step
     // is already committed or has more than one live attempt (the latest keeps the key).
-    final used = {for (final item in durable) item.key};
     final latest = {for (final draft in _drafts.values) draft.rowKey: draft};
-    return [
+    for (final item in durable.whereType<AssistantChatItem>()) {
+      latest.remove(item.key);
+    }
+    return _items = [
       ...durable,
-      for (final draft in _drafts.values)
-        ...draft.items(useRowKey: !used.contains(draft.rowKey) && identical(latest[draft.rowKey], draft)),
+      for (final draft in _drafts.values) ...draft.items(useRowKey: identical(latest[draft.rowKey], draft)),
     ];
   }
 
@@ -340,6 +366,7 @@ class ChatTranscript {
             _runningOverride = false;
           case AssistantMessageEvent(:final turn, :final step) || AssistantAttemptEvent(:final turn, :final step):
             _drafts.removeWhere((_, d) => d.turn == turn && d.step == step && d.startedAfterSeq < event.seq);
+            _items = null;
           default:
             break;
         }
@@ -347,12 +374,14 @@ class ChatTranscript {
         return true;
       case AssistantStreamStarted():
         _drafts[event.attemptId] = _Draft(event.attemptId, event.turn, event.step, event.startedAfterSeq);
+        _items = null;
         return true;
       case AssistantChunkEvent():
         final draft = _drafts[event.attemptId];
         if (draft == null || event.index < draft.nextIndex) return false;
         draft.apply(event.chunk);
         draft.nextIndex = event.index + 1;
+        _items = null;
         return true;
       case AssistantStreamEnded():
         final draft = _drafts[event.attemptId];
@@ -363,17 +392,22 @@ class ChatTranscript {
         } else {
           draft.streaming = false;
         }
+        _items = null;
         return true;
       case ApprovalRequestedEvent(:final request):
         _approvals[request.eventId] = request;
         _durable = null;
+        _items = null;
         return true;
       case UserQuestionRequestedEvent(:final request):
         _questions[request.eventId] = request;
         return true;
       case HostRequestCancelledEvent(:final eventId):
         final removed = _approvals.remove(eventId) != null || _questions.remove(eventId) != null;
-        if (removed) _durable = null;
+        if (removed) {
+          _durable = null;
+          _items = null;
+        }
         return removed;
       case SessionStatusEvent(:final running):
         _runningOverride = running;
@@ -453,17 +487,42 @@ class _DurableFold {
   final bool showSyntheticUserMessages;
   final items = <Object>[];
   final tools = <String, _ToolBuilder>{};
-  final approvalCalls = <String, String>{};
+  final phoneCallsBySeq = <int, _ToolBuilder>{};
+  final splitCallIds = <String>{};
+  final approvalCalls = <String, ({String callId, _ToolBuilder? owner})>{};
   final messageKeys = <String>{};
   final unresolved = <_ToolBuilder>{};
 
-  _ToolBuilder tool(String callId, String name, String arguments, int seq) {
-    return tools.putIfAbsent(callId, () {
-      final builder = _ToolBuilder(callId, name, arguments, seq);
-      items.add(_ToolPlaceholder(builder));
-      unresolved.add(builder);
-      return builder;
-    });
+  /// Whether [apply] can change what [build] gives for [event].
+  static bool folds(SessionLogEvent event, bool showSyntheticUserMessages) => switch (event) {
+    UserMessageEvent() => event.isHumanPrompt || showSyntheticUserMessages,
+    AssistantMessageEvent() ||
+    ToolCallEvent() ||
+    ToolResultEvent() ||
+    ApprovalAskedEvent(callId: _?) ||
+    ApprovalDecidedEvent() ||
+    TurnEndedEvent() ||
+    LlmRetryEvent() => true,
+    _ => false,
+  };
+
+  _ToolBuilder tool(String callId, String name, String arguments, int seq, {bool start = false}) {
+    final previous = tools[callId];
+    if (previous != null &&
+        !(start && previous.dispatched && (previous.phoneRunId != null || name == 'mcp__phone__task'))) {
+      return previous;
+    }
+    if (previous != null) splitCallIds.add(callId);
+    final builder = _ToolBuilder(callId, name, arguments, seq);
+    tools[callId] = builder;
+    items.add(_ToolPlaceholder(builder));
+    unresolved.add(builder);
+    return builder;
+  }
+
+  _ToolBuilder? approvalOwner(String callId) {
+    if (!splitCallIds.contains(callId)) return tools[callId];
+    return unresolved.where((builder) => builder.callId == callId).singleOrNull;
   }
 
   void apply(SessionLogEvent event) {
@@ -482,39 +541,62 @@ class _DurableFold {
           ),
         );
       case AssistantMessageEvent(:final message):
-        if (message.text.trim().isNotEmpty || message.reasoning.trim().isNotEmpty || event.interrupted) {
+        final text = message.text;
+        final reasoning = message.reasoning;
+        final screenLine = message.id.startsWith('screen:');
+        final saidAt = screenLine ? asEpochMs(event.data['saidAtUtc']) : null;
+        if (text.trim().isNotEmpty || reasoning.trim().isNotEmpty || event.interrupted) {
           final rowKey = 'm${event.turn}.${event.step}';
           items.add(
             AssistantChatItem(
               id: 'a${event.seq}',
               rowKey: messageKeys.add(rowKey) ? rowKey : null,
               seq: event.seq,
-              time: event.time,
-              text: message.text,
-              reasoning: message.reasoning,
+              time: saidAt ?? event.time,
+              text: text,
+              reasoning: reasoning,
               interrupted: event.interrupted,
+              isFinalAnswer: message.isFinalAnswer,
+              screenLine: screenLine,
               usage: event.usage,
               model: message.source.model,
             ),
           );
         }
         for (final call in message.toolCalls) {
-          tool(call.id, call.name, call.arguments, event.seq);
+          tool(call.id, call.name, call.arguments, event.seq, start: true);
         }
       case ToolCallEvent():
-        tool(event.callId, event.name, event.arguments, event.seq).dispatched = true;
+        final builder = tool(event.callId, event.name, event.arguments, event.seq, start: true)..dispatched = true;
+        if (event.name == 'mcp__phone__task') {
+          builder.phoneRunId = event.phoneRunId;
+          builder.phoneCallSeq = event.seq;
+          phoneCallsBySeq[event.seq] = builder;
+        }
       case ToolResultEvent():
-        final builder = tool(event.callId, 'tool', '', event.seq);
+        final referenced = phoneCallsBySeq[event.callSeq];
+        if (referenced != null && referenced.callId != event.callId) break;
+        // A late or paged-out result must never settle a newer phone call with the same id.
+        final current = tools[event.callId];
+        if (referenced == null &&
+            (current?.phoneRunId != null || (event.callSeq != null && current?.phoneCallSeq != null))) {
+          break;
+        }
+        final builder = referenced ?? tool(event.callId, 'tool', '', event.seq);
         unresolved.remove(builder);
         builder
           ..result = event
           ..dispatched = true;
       case ApprovalAskedEvent(:final callId?):
-        approvalCalls[event.approvalId] = callId;
-        tools[callId]?.approvalAsked = true;
+        final owner = approvalOwner(callId);
+        approvalCalls[event.approvalId] = (callId: callId, owner: owner);
+        owner?.approvalAsked = true;
       case ApprovalDecidedEvent():
-        final callId = approvalCalls[event.approvalId];
-        if (callId != null) tools[callId]?.approvalOutcome = event.outcome;
+        final asked = approvalCalls[event.approvalId];
+        if (asked != null) {
+          final owner = asked.owner ?? (splitCallIds.contains(asked.callId) ? null : tools[asked.callId]);
+          owner?.approvalOutcome = event.outcome;
+        }
       case TurnEndedEvent(:final reason):
         for (final builder in unresolved) {
           builder.turnEnded = true;
@@ -539,13 +621,16 @@ class _DurableFold {
   }
 
   List<ChatItem> build(Iterable<ApprovalRequest> approvals) {
-    final pendingByCall = {
-      for (final request in approvals)
-        if (request.callId != null) request.callId!: request,
-    };
+    final pendingByOwner = <_ToolBuilder, ApprovalRequest>{};
+    for (final request in approvals) {
+      final callId = request.callId;
+      if (callId == null) continue;
+      final owner = approvalOwner(callId);
+      if (owner != null) pendingByOwner[owner] = request;
+    }
     return [
       for (final item in items)
-        if (item is _ToolPlaceholder) item.builder.build(pendingByCall[item.builder.callId]) else item as ChatItem,
+        if (item is _ToolPlaceholder) item.builder.build(pendingByOwner[item.builder]) else item as ChatItem,
     ];
   }
 }
@@ -562,11 +647,18 @@ class _ToolBuilder {
   final String name;
   final String arguments;
   final int seq;
+  String? phoneRunId;
+  int? phoneCallSeq;
   bool dispatched = false;
   bool approvalAsked = false;
   bool turnEnded = false;
   ApprovalOutcome? approvalOutcome;
   ToolResultEvent? result;
+
+  /// The last item built, and the result it was built from: a call nothing
+  /// happened to since keeps its item.
+  ToolChatItem? _item;
+  ToolResultEvent? _itemResult;
 
   ToolChatItem build(ApprovalRequest? pending) {
     final result = this.result;
@@ -581,12 +673,26 @@ class _ToolBuilder {
     } else {
       status = ToolStatus.running;
     }
-    return ToolChatItem(
+    final built = _item;
+    if (built != null &&
+        built.status == status &&
+        built.phoneRunId == phoneRunId &&
+        built.seq == (phoneCallSeq ?? seq) &&
+        identical(_itemResult, result) &&
+        // Read from the event's data each time, not kept with it.
+        identical(built.meta, result?.meta) &&
+        identical(built.pendingApproval, pending) &&
+        built.approvalOutcome == approvalOutcome) {
+      return built;
+    }
+    _itemResult = result;
+    return _item = ToolChatItem(
       callId: callId,
       name: name,
       arguments: arguments,
       status: status,
-      seq: seq,
+      seq: phoneCallSeq ?? seq,
+      phoneRunId: phoneRunId,
       resultParts: result?.message.parts ?? const [],
       failure: result?.failure,
       approvalOutcome: approvalOutcome,
@@ -1098,9 +1204,9 @@ class _TurnTracer {
             lastToken: bounds.last,
             retries: failures.length,
             retryFailures: List.unmodifiable(failures.where((f) => f.isNotEmpty)),
-            hasText: message.text.trim().isNotEmpty,
-            hasReasoning: message.reasoning.trim().isNotEmpty,
-            toolCalls: message.toolCalls.length,
+            hasText: message.parts.any((p) => p is TextPart && p.text.trim().isNotEmpty),
+            hasReasoning: message.parts.any((p) => p is ReasoningPart && p.text.trim().isNotEmpty),
+            toolCalls: message.parts.whereType<ToolCallPart>().length,
             interrupted: event.interrupted,
           ),
         );

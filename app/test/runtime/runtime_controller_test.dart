@@ -3,8 +3,8 @@ import 'dart:async';
 import 'package:dsh_app/runtime/runtime_bridge.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/engine_control.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -12,56 +12,54 @@ class _Bridge extends RuntimeBridge {
   final stream = StreamController<RuntimeEvent>.broadcast(sync: true);
   final initialStatus = Completer<RuntimeStatus>();
   final initialLogs = Completer<RuntimeLogSnapshot>();
-  final stopResult = Completer<void>();
-  final stopOwnedResult = Completer<void>();
-  final ownedStopTickets = <int>[];
+  final statusResults = <Completer<RuntimeStatus>>[];
+  Object? startError;
+  Object? stopError;
+  Object? reopenError;
+  var reopens = 0;
   var starts = 0;
-  var deferReady = false;
-  var nextTicket = 1;
 
   @override
   Stream<RuntimeEvent> get events => stream.stream;
   @override
-  Future<RuntimeStatus> status() => initialStatus.future;
+  Future<RuntimeStatus> status() {
+    final result = statusResults.isEmpty ? initialStatus : Completer<RuntimeStatus>();
+    statusResults.add(result);
+    return result.future;
+  }
+
   @override
   Future<RuntimeLogSnapshot> logSnapshot({int lines = 300}) => initialLogs.future;
+
   @override
-  Future<void> stop() => stopResult.future;
-  @override
-  Future<void> stopOwnedStart(int ticket) async {
-    ownedStopTickets.add(ticket);
-    await stopOwnedResult.future;
-    stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
+  Future<void> stop() async {
+    if (stopError case final error?) throw error;
   }
 
   @override
   Future<void> start({
     Map<String, String> env = const {},
     bool phoneStorage = false,
-    bool visualReplies = true,
     EngineMode? mode,
+    bool visualReplies = true,
   }) async {
-    await startOwned(env: env, phoneStorage: phoneStorage, visualReplies: visualReplies, mode: mode);
+    starts++;
+    if (startError case final error?) throw error;
   }
 
   @override
-  Future<int> startOwned({
-    Map<String, String> env = const {},
-    bool phoneStorage = false,
-    bool visualReplies = true,
-    EngineMode? mode,
-  }) async {
-    starts++;
-    final ticket = nextTicket++;
-    stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.starting)));
-    if (!deferReady) stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.running)));
-    return ticket;
+  Future<void> reopenApp() async {
+    reopens++;
+    if (reopenError case final error?) throw error;
   }
+
+  @override
+  Future<void> reset({ResetKeep keep = const ResetKeep()}) async {}
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-
+  SharedPreferences.setMockInitialValues({});
   late _Bridge bridge;
   late ProviderContainer container;
   setUp(() {
@@ -73,30 +71,21 @@ void main() {
     container.dispose();
     await bridge.stream.close();
   });
-  setUp(() => SharedPreferences.setMockInitialValues({}));
 
   Future<void> flush() => Future<void>.delayed(Duration.zero);
 
-  test('ordinary start omits owner ticket and restart start returns one', () async {
-    final calls = <MethodCall>[];
-    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    const channel = MethodChannel('dsh/runtime');
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      calls.add(call);
-      return call.method == 'start' && (call.arguments as Map)['returnTicket'] == true ? 73 : null;
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  test('no native runtime (no dsh/runtime handler): loaded, only remote hosts', () async {
+    bridge.initialStatus.completeError(MissingPluginException());
+    await flush();
+    final state = container.read(localRuntimeProvider);
+    expect(state.loaded, isTrue);
+    expect(state.available, isFalse);
+  });
 
-    final bridge = RuntimeBridge();
-    await bridge.start();
-    final ticket = await bridge.startOwned();
-    await bridge.stopOwnedStart(ticket);
-
-    expect(ticket, 73);
-    expect(calls.map((call) => call.method), ['start', 'start', 'stop']);
-    expect((calls[0].arguments as Map).containsKey('returnTicket'), isFalse);
-    expect((calls[1].arguments as Map)['returnTicket'], isTrue);
-    expect((calls[2].arguments as Map)['startTicket'], 73);
+  test('any other status failure still counts as a runtime that is there', () async {
+    bridge.initialStatus.completeError(PlatformException(code: 'io'));
+    await flush();
+    expect(container.read(localRuntimeProvider).available, isTrue);
   });
 
   test('late logs cannot overwrite a newer running event', () async {
@@ -108,6 +97,71 @@ void main() {
     await flush();
     expect(container.read(localRuntimeProvider).status.phase, RuntimePhase.running);
     expect(container.read(localRuntimeLogsProvider), ['old log']);
+  });
+
+  for (final latest in [
+    const RuntimeStatus(
+      phase: RuntimePhase.running,
+      baseUrl: 'http://127.0.0.1:41234',
+      token: 'synthetic-current-launch',
+    ),
+    const RuntimeStatus(phase: RuntimePhase.installed),
+    const RuntimeStatus(phase: RuntimePhase.installing),
+  ]) {
+    test('late initial status cannot overwrite a newer ${latest.phase.name} event', () async {
+      bridge.stream.add(RuntimeStatusEvent(latest));
+      expect(container.read(localRuntimeProvider).status, same(latest));
+      if (latest.phase == RuntimePhase.installing) {
+        bridge.stream.add(const RuntimeProgressEvent(step: 'extract', done: 1, total: 2));
+      }
+      bridge.initialStatus.complete(
+        const RuntimeStatus(
+          phase: RuntimePhase.running,
+          baseUrl: 'http://127.0.0.1:3080',
+          token: 'synthetic-retired-launch',
+        ),
+      );
+      await flush();
+      final current = container.read(localRuntimeProvider);
+      expect(
+        (current.status.phase, current.status.baseUrl, current.status.token),
+        (latest.phase, latest.baseUrl, latest.token),
+      );
+      expect(current.loaded, isTrue);
+      if (latest.phase == RuntimePhase.installing) expect(current.progress?.done, 1);
+    });
+  }
+
+  test('the status read after reset supersedes a pending initial read', () async {
+    final reset = container.read(localRuntimeProvider.notifier).reset();
+    await flush();
+    expect(bridge.statusResults, hasLength(2));
+    const resetStatus = RuntimeStatus(phase: RuntimePhase.notInstalled);
+    bridge.statusResults.last.complete(resetStatus);
+    await reset;
+    bridge.initialStatus.complete(
+      const RuntimeStatus(
+        phase: RuntimePhase.running,
+        baseUrl: 'http://127.0.0.1:3080',
+        token: 'synthetic-retired-launch',
+      ),
+    );
+    await flush();
+    final status = container.read(localRuntimeProvider).status;
+    expect((status.phase, status.baseUrl, status.token), (RuntimePhase.notInstalled, null, null));
+  });
+
+  test('a retired read failure cannot finish loading for a newer read', () async {
+    final reset = container.read(localRuntimeProvider.notifier).reset();
+    await flush();
+    expect(bridge.statusResults, hasLength(2));
+    bridge.initialStatus.completeError(StateError('retired status query failed'));
+    await flush();
+    final loadedWhilePending = container.read(localRuntimeProvider).loaded;
+    bridge.statusResults.last.complete(const RuntimeStatus(phase: RuntimePhase.notInstalled));
+    await reset;
+    expect(loadedWhilePending, isFalse);
+    expect(container.read(localRuntimeProvider).loaded, isTrue);
   });
 
   test('keeps the most recent 1000 log lines', () async {
@@ -135,123 +189,52 @@ void main() {
     expect(container.read(localRuntimeProvider).notice?.seq, 2);
   });
 
+  group('a start HarmonyOS can only do in a new process', () {
+    final once = PlatformException(code: 'ohos_restart_required');
+
+    test('reopens the app', () async {
+      bridge.startError = once;
+      await container.read(localRuntimeProvider.notifier).start();
+      expect(bridge.reopens, 1);
+      expect(container.read(localRuntimeProvider).notice, isNull);
+    });
+
+    test('says so when the system refuses, and goes no further', () async {
+      bridge.startError = once;
+      bridge.reopenError = PlatformException(code: '16000053');
+      await container.read(localRuntimeProvider.notifier).startIn(EngineMode.normal);
+      expect(bridge.reopens, 1);
+      expect(container.read(localRuntimeProvider).notice, isNotNull);
+    });
+
+    test('any other refusal stays the caller\'s', () async {
+      bridge.startError = PlatformException(code: 'install_busy');
+      await expectLater(container.read(localRuntimeProvider.notifier).start(), throwsA(isA<PlatformException>()));
+      expect(bridge.reopens, 0);
+    });
+
+    test('a plain start asks nothing more', () async {
+      await container.read(localRuntimeProvider.notifier).start();
+      expect(bridge.reopens, 0);
+    });
+  });
+
   test('a status failure still ends initial loading', () async {
     bridge.initialStatus.completeError(StateError('offline'));
     await flush();
     expect(container.read(localRuntimeProvider).loaded, isTrue);
   });
 
-  test('restart does not start until stop completion is observed', () async {
+  test('an unconfirmed root cleanup prevents the next start', () async {
     bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
     await flush();
-
-    final restarting = EngineControl.restart(container, stopTimeout: const Duration(seconds: 1));
-    await flush();
-    expect(bridge.starts, 0);
-
-    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
-    bridge.stopResult.complete();
-    await restarting;
-    expect(bridge.starts, 1);
-  });
-
-  test('restart timeout fails without starting', () async {
-    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
-    await flush();
+    bridge.stopError = StateError('runtime stop or root cleanup is unconfirmed');
 
     await expectLater(
-      EngineControl.restart(container, stopTimeout: const Duration(milliseconds: 10)),
-      throwsA(isA<TimeoutException>()),
-    );
-    expect(bridge.starts, 0);
-  });
-
-  test('an unconfirmed stop failure prevents the next start', () async {
-    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
-    await flush();
-    bridge.stopResult.completeError(StateError('runtime stop or root cleanup is unconfirmed'));
-
-    await expectLater(
-      EngineControl.restart(container, stopTimeout: const Duration(seconds: 1)),
+      EngineControl.restart(container),
       throwsA(isA<StateError>().having((error) => error.message, 'message', contains('root cleanup is unconfirmed'))),
     );
     expect(bridge.starts, 0);
   });
 
-  test('restart completes only after the new run is ready', () async {
-    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
-    bridge.deferReady = true;
-    await flush();
-
-    final restarting = EngineControl.restart(container, stopTimeout: const Duration(seconds: 1));
-    var completed = false;
-    unawaited(restarting.then((_) => completed = true));
-    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
-    bridge.stopResult.complete();
-    await flush();
-    expect(bridge.starts, 1);
-    expect(completed, isFalse);
-
-    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.running)));
-    await restarting;
-  });
-
-  test('restart reports a new run failure', () async {
-    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
-    bridge.deferReady = true;
-    await flush();
-
-    final restarting = EngineControl.restart(container, stopTimeout: const Duration(seconds: 1));
-    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
-    bridge.stopResult.complete();
-    await flush();
-    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.starting)));
-    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.error, error: 'root startup failed')));
-    await expectLater(
-      restarting,
-      throwsA(isA<StateError>().having((error) => error.message, 'message', contains('root startup failed'))),
-    );
-  });
-
-  test('cancel after start acceptance stops that owner before a later start', () async {
-    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.installed));
-    bridge.deferReady = true;
-    await flush();
-
-    final cancellation = Completer<void>();
-    final restarting = EngineControl.restart(container, cancelRequested: cancellation.future, isCurrent: () => true);
-    await flush();
-    expect(bridge.starts, 1);
-
-    var completed = false;
-    unawaited(
-      restarting.then<void>(
-        (_) {
-          completed = true;
-        },
-        onError: (Object error, StackTrace stack) {
-          completed = true;
-        },
-      ),
-    );
-    cancellation.complete();
-    await flush();
-    expect(bridge.ownedStopTickets, [1]);
-    expect(completed, isFalse);
-
-    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.running)));
-    await flush();
-    expect(completed, isFalse);
-
-    bridge.stopOwnedResult.complete();
-    await expectLater(
-      restarting,
-      throwsA(isA<StateError>().having((error) => error.message, 'message', contains('cancelled'))),
-    );
-
-    bridge.deferReady = false;
-    await EngineControl.restart(container, isCurrent: () => true);
-    expect(bridge.starts, 2);
-    expect(bridge.ownedStopTickets, [1]);
-  });
 }

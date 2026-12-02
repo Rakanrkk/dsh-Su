@@ -3,6 +3,7 @@
 // `flutter test --update-goldens test/share_hosted/hosted_links_page_test.dart`.
 
 import 'package:dsh_app/share_hosted/hosted_client.dart';
+import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/share_hosted/hosted_crypto.dart';
 import 'package:dsh_app/share_hosted/hosted_link.dart';
 import 'package:dsh_app/share_hosted/hosted_links_state.dart';
@@ -11,8 +12,16 @@ import 'package:dsh_app/ui/share_hosted/hosted_links_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:timezone/data/latest.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
 
 import '../chat/support/harness.dart';
+import '../secrets/hosted_storage_recovery_test.dart' show FaultStorage;
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:dsh_app/l10n/l10n.dart';
+
+import '../support/english_preview.dart' show useEnglish, inEnglish;
 import 'hosted_client_test.dart' show FakeHost;
 import 'hosted_links_state_test.dart' show MemoryStore;
 
@@ -55,6 +64,7 @@ Future<(FakeHost, MemoryStore)> _pump(
       brightness: brightness,
       overrides: [
         hostedLinkStoreProvider.overrideWithValue(store),
+        hostedLinksClockProvider.overrideWithValue(() => _now),
         hostedShareClientProvider.overrideWithValue(
           HostedShareClient(client: host.client, origin: 'https://go.example'),
         ),
@@ -66,6 +76,103 @@ Future<(FakeHost, MemoryStore)> _pump(
 }
 
 void main() {
+  for (final english in [false, true]) {
+    testWidgets('read retry and failed delete are visible (${english ? "en" : "zh"})', (tester) async {
+      if (english) useEnglish();
+      usePhoneView(tester);
+      final storage = FaultStorage([_links.first])..readError = PlatformException(code: 'locked');
+      await tester.pumpWidget(
+        testApp(
+          english ? inEnglish(const HostedLinksPage()) : const HostedLinksPage(),
+          overrides: [
+            operatingSystemProvider.overrideWithValue('ohos'),
+            hostedLinkStoreProvider.overrideWithValue(SecureHostedLinkStore(storage)),
+            hostedLinksClockProvider.overrideWithValue(() => _now),
+          ],
+        ),
+      );
+      await pumpFrames(tester, 6);
+      expect(find.text(appL10n.remoteHostedLoadFailed), findsOneWidget);
+      storage.readError = null;
+      await tester.tap(find.text(appL10n.commonRetry));
+      await pumpFrames(tester, 6);
+      expect(find.text(_links.first.title), findsOneWidget);
+      storage.writeError = PlatformException(code: 'locked');
+      await tester.tap(find.byKey(const ValueKey('hosted-delete-M000000001')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, appL10n.commonDelete));
+      await pumpFrames(tester, 6);
+      expect(find.text(_links.first.title), findsOneWidget);
+      expect(find.text(appL10n.remoteHostedDeleteSaveFailed), findsOneWidget);
+      expect(find.text(appL10n.remoteHostedLinkDeleted), findsNothing);
+    });
+  }
+  testWidgets('opening the page retries a prior read failure without losing unsaved links on re-open', (tester) async {
+    usePhoneView(tester);
+    final storage = FaultStorage([_links.first])..readError = PlatformException(code: 'locked');
+    final container = ProviderContainer(
+      overrides: [
+        operatingSystemProvider.overrideWithValue('ohos'),
+        hostedLinkStoreProvider.overrideWithValue(SecureHostedLinkStore(storage)),
+        hostedLinksClockProvider.overrideWithValue(() => _now),
+      ],
+    );
+    addTearDown(container.dispose);
+    final links = container.read(hostedLinksProvider.notifier);
+    await links.ready;
+    storage.readError = null;
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: testApp(HostedLinksPage(clock: () => _now)),
+      ),
+    );
+    await pumpFrames(tester, 6);
+    expect(find.text(_links.first.title), findsOneWidget);
+    storage.writeError = PlatformException(code: 'locked');
+    await links.add(_links[1]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: testApp(HostedLinksPage(clock: () => _now)),
+      ),
+    );
+    await pumpFrames(tester, 6);
+    expect(find.text(_links[1].title), findsOneWidget);
+    expect(find.textContaining('尚未保存'), findsOneWidget);
+  });
+  testWidgets('undo save failure restores the row and warns about restart instead of deleting', (tester) async {
+    usePhoneView(tester);
+    final storage = FaultStorage([_links.first]);
+    final host = FakeHost();
+    await tester.pumpWidget(
+      testApp(
+        const HostedLinksPage(),
+        overrides: [
+          operatingSystemProvider.overrideWithValue('ohos'),
+          hostedLinkStoreProvider.overrideWithValue(SecureHostedLinkStore(storage)),
+          hostedLinksClockProvider.overrideWithValue(() => _now),
+          hostedShareClientProvider.overrideWithValue(
+            HostedShareClient(client: host.client, origin: 'https://go.example'),
+          ),
+        ],
+      ),
+    );
+    await pumpFrames(tester, 6);
+    await tester.tap(find.byKey(const ValueKey('hosted-delete-M000000001')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, appL10n.commonDelete));
+    await pumpFrames(tester, 3);
+    storage.writeError = PlatformException(code: 'locked');
+    await tester.tap(find.text(appL10n.remoteUndo));
+    await tester.pumpAndSettle();
+    expect(find.text(_links.first.title), findsOneWidget);
+    expect(find.text(appL10n.remoteHostedUndoUnsaved), findsOneWidget);
+    await tester.pump(HostedLinksController.undoWindow + const Duration(seconds: 1));
+    expect(host.requests, isEmpty);
+  });
   test('expiry wording', () {
     expect(hostedExpiryText(_links[0], _now), '11 月 24 日到期');
     expect(hostedExpiryText(_links[1], _now), '明天到期');
@@ -73,6 +180,37 @@ void main() {
     expect(hostedExpiryText(_links[3], _now), '已过期');
     expect(hostedExpiryText(_link('A000000005', 't', expires: DateTime(2026, 10, 25, 20)), _now), '今天到期');
     expect(hostedExpiryText(_link('M000000006', 't', expires: DateTime(2027, 1, 3, 9)), _now), '2027 年 1 月 3 日到期');
+  });
+
+  test('expiry wording uses calendar dates and preserves expiry instants across daylight saving changes', () {
+    if (!tz.timeZoneDatabase.isInitialized) tzdata.initializeTimeZones();
+    final previous = tz.local;
+    addTearDown(() => tz.setLocalLocation(previous));
+    final zone = tz.getLocation('America/New_York');
+    tz.setLocalLocation(zone);
+    DateTime at(int month, int day, [int hour = 9, int minute = 5]) =>
+        tz.TZDateTime(zone, 2026, month, day, hour, minute);
+
+    expect(at(3, 9, 0, 0).difference(at(3, 8, 0, 0)).inHours, 23);
+    expect(at(11, 2, 0, 0).difference(at(11, 1, 0, 0)).inHours, 25);
+    for (final (now, expires, expected) in [
+      (at(3, 8), at(3, 9), '明天到期'),
+      (at(3, 7), at(3, 9), '3 月 9 日到期'),
+      (at(11, 1), at(11, 2), '明天到期'),
+    ]) {
+      expect(expires.toLocal(), same(expires));
+      expect(linkExpiryText(expires, now), expected, reason: '$now / $expires');
+    }
+
+    // The later instant has an earlier wall-clock time during the repeated hour.
+    final earlier = tz.TZDateTime.from(DateTime.utc(2026, 11, 1, 5, 45), zone);
+    final later = tz.TZDateTime.from(DateTime.utc(2026, 11, 1, 6, 15), zone);
+    expect(earlier.hour, 1);
+    expect(later.hour, 1);
+    expect(linkExpiryText(later, earlier), '今天到期');
+    expect(_link('A000000007', 't', expires: later).isExpired(earlier), isFalse);
+    expect(linkExpiryText(earlier, later), '已过期');
+    expect(_link('A000000008', 't', expires: earlier).isExpired(later), isTrue);
   });
 
   testWidgets('lists every link with its expiry', (tester) async {

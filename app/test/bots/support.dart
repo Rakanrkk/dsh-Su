@@ -7,21 +7,20 @@ import 'package:dsh_app/state/bots_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/notify_state.dart';
 import 'package:dsh_app/state/plugins_state.dart';
+import 'package:dsh_app/ui/bots/bot_format.dart' show botClock;
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
+import 'package:flutter_test/flutter_test.dart';
 
 import '../chat/support/harness.dart' show fakeConnection;
 
 class FakeDsBotTransport implements DsBotTransport {
-  FakeDsBotTransport({Map<String, Object?>? team, DateTime? sampleAt})
-    : chatItems = sampleChat(sampleAt: sampleAt),
-      roomItems = sampleRoomItems(sampleAt: sampleAt) {
-    final data = team ?? sampleTeam(sampleAt: sampleAt);
+  FakeDsBotTransport({Map<String, Object?>? team}) {
+    final data = team ?? sampleTeam();
     handlers.addAll({
       'hello': (_) => helloAnswer(),
-      'state': (payload) =>
-          payload['since'] == data['revision'] ? {...liveOf(data, sampleAt: sampleAt), 'unchanged': true} : data,
+      'state': (payload) => payload['since'] == data['revision'] ? {...liveOf(data), 'unchanged': true} : data,
       'chat': (payload) => {'sessionId': '${payload['botId']}-c', 'items': chatItems, 'cursor': null},
       'room-chat': (payload) => {
         'roomId': payload['roomId'],
@@ -44,8 +43,8 @@ class FakeDsBotTransport implements DsBotTransport {
   final Map<String, Object? Function(Map<String, Object?> payload)> handlers = {};
   final List<(String, Map<String, Object?>)> calls = [];
 
-  List<Object?> chatItems;
-  List<Object?> roomItems;
+  List<Object?> chatItems = sampleChat();
+  List<Object?> roomItems = sampleRoomItems();
   bool roomRunning = false;
   String? roomSpeaking;
   Map<String, Object?> memory = sampleMemory();
@@ -115,14 +114,10 @@ class FakeDsBotTransport implements DsBotTransport {
 class RecordingNotifyChannel extends NotifyChannel {
   final List<NotifyPost> shown = [];
   final List<String> cancelledGroups = [];
-  Future<NotifyShowResult> Function(NotifyPost post)? showReply;
 
   @override
   Future<NotifyShowResult> show(NotifyPost post, {bool Function()? stillCurrent}) async {
-    if (stillCurrent?.call() == false) return const NotifyShowResult(delivered: false, reason: 'cancelled');
     shown.add(post);
-    final reply = showReply;
-    if (reply != null) return reply(post);
     return const NotifyShowResult.success();
   }
 
@@ -145,10 +140,10 @@ const tinyPhoto =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAB20lEQVR4nA3LoRGGIBiA4X8FVzDZdQADkeqdA3hkmoUBvgEoNLLHANxRDW8gOACu4Ar+Pv35/Qa6gX5gHFADy4AZ2AdkIAwcA2WgDtwDz8A78PtNdBP9xDihJpYJM7FPyESYOCbKRJ24J56Jd/rCTDfTz4wzamaZMTP7jMyEmWOmzNSZe+aZeecvaDpNrxk1SrNojGbXiCZoDk3RVM2teTSv/sJKt9KvjCtqZVkxK/uKrISVY6Ws1JV75Vl51y9sdBv9xrihNpYNs7FvyEbYODbKRt24N56Nd/uCpbP0ltGiLIvFWHaLWILlsBRLtdyWx/LaLzg6R+8YHcqxOIxjd4gjOA5HcVTH7Xgcr/uC0Am9MApKWAQj7IIIQTiEIlThFh7hlS94Ok/vGT3Ks3iMZ/eIJ3gOT/FUz+15PK//QqSL9JExoiJLxET2iERC5IiUSI3ckSfyxi8kukSfGBMqsSRMYk9IIiSOREnUxJ14Em/6QqbL9JkxozJLxmT2jGRC5siUTM3cmSfz5i+cdCf9yXiiTpYTc7KfyEk4OU7KST25T56T9/zCRXfRX4wX6mK5MBf7hVyEi+OiXNSL++K5eK8vNLpG3xgbqrE0TGNvSCM0jkZp1MbdeBpv4w9hucmQU0mAqQAAAABJRU5ErkJggg==';
 
 /// Chief (Main, working), Writer, Coder with a photo, and one group.
-Map<String, Object?> sampleTeam({bool working = true, Map<String, Object?> questions = const {}, DateTime? sampleAt}) {
-  // Before any sample messages whatever the clock says, so the list order
+Map<String, Object?> sampleTeam({bool working = true, Map<String, Object?> questions = const {}}) {
+  // Before any of today's messages whatever the clock says, so the list order
   // (newest activity first) does not depend on when the test runs.
-  final now = todayAt(0, 0, sampleAt: sampleAt).millisecondsSinceEpoch;
+  final now = todayAt(0, 0).millisecondsSinceEpoch;
   return {
     'revision': 7,
     'mainBotIds': ['m1'],
@@ -208,13 +203,13 @@ Map<String, Object?> sampleTeam({bool working = true, Map<String, Object?> quest
     'readOnly': null,
     // Kept so the live-only answer to a later read says the same.
     'working': working,
-    ...liveOf({'working': working}, sampleAt: sampleAt),
+    ...liveOf({'working': working}),
   };
 }
 
-Map<String, Object?> liveOf(Map<String, Object?> data, {List<Object?> approvals = const [], DateTime? sampleAt}) {
+Map<String, Object?> liveOf(Map<String, Object?> data, {List<Object?> approvals = const []}) {
   final working = data['working'] != false;
-  final now = (sampleAt ?? DateTime.now()).millisecondsSinceEpoch;
+  final now = botClock().millisecondsSinceEpoch;
   return {
     'revision': data['revision'] ?? 7,
     'activity': working ? {'m1': 'tool'} : <String, Object?>{},
@@ -230,8 +225,8 @@ Map<String, Object?> liveOf(Map<String, Object?> data, {List<Object?> approvals 
   };
 }
 
-List<Object?> sampleChat({DateTime? sampleAt}) {
-  final base = todayAt(14, 2, sampleAt: sampleAt).millisecondsSinceEpoch;
+List<Object?> sampleChat() {
+  final base = todayAt(14, 2).millisecondsSinceEpoch;
   return [
     {'kind': 'user', 'text': '帮我看看发布会的准备进度', 'time': base},
     {
@@ -244,8 +239,8 @@ List<Object?> sampleChat({DateTime? sampleAt}) {
   ];
 }
 
-List<Object?> sampleRoomItems({DateTime? sampleAt}) {
-  final base = todayAt(15, 10, sampleAt: sampleAt).millisecondsSinceEpoch;
+List<Object?> sampleRoomItems() {
+  final base = todayAt(15, 10).millisecondsSinceEpoch;
   return [
     {'id': '1', 'kind': 'user', 'text': '周五的发布会，大家分一下工', 'time': base},
     {
@@ -301,11 +296,16 @@ Future<void> settle([int rounds = 6]) async {
   }
 }
 
-/// At a fixed clock time on the sample day.
-final goldenSampleAt = DateTime(2020, 1, 15);
+/// Pins both the displayed time and sample dates, away from their "just now" windows.
+void useBotGoldenClock() {
+  final previous = botClock;
+  botClock = () => DateTime(2026, 10, 24, 18);
+  addTearDown(() => botClock = previous);
+}
 
-DateTime todayAt(int hour, int minute, {DateTime? sampleAt}) {
-  final now = sampleAt ?? DateTime.now();
+/// A time on the same calendar day as the Bot timestamp formatter.
+DateTime todayAt(int hour, int minute) {
+  final now = botClock();
   return DateTime(now.year, now.month, now.day, hour, minute);
 }
 

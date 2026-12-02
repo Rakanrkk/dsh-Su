@@ -1,13 +1,9 @@
 /// Where in-app updates come from. Everything network-facing about updates is
 /// configured here; the conventions and trade-offs are in `docs/release.md`.
 ///
-/// Every build asks our own copy of the release files first
-/// ([updateDownloadOrigin]: `/update.json`, `/download/<version>/<file>`), then
-/// GitHub and the public accelerators, and the rate-limited GitHub API last.
-/// Beta builds carry a channel token (`--dart-define=DSH_BETA_CHANNEL_TOKEN`,
-/// put in by `tooling/build-apk.sh`): they ask the beta channel before all of
-/// that ([UpdateChannel], `go.dshtui.com/beta/update.json`,
-/// docs/design/share-links.md) and download from it with the token.
+/// Checks compare our own release feed and GitHub's manifest. Beta builds
+/// also compare their channel ([UpdateChannel], `go.dshtui.com/beta/update.json`).
+/// The GitHub API backs up its manifest; public accelerators are a last resort.
 ///
 /// Build-time overrides (no code change needed):
 /// - `--dart-define=DSH_BETA_CHANNEL_ORIGIN=https://example.com` moves the beta
@@ -26,8 +22,8 @@ library;
 const updateRepo = String.fromEnvironment('DSH_UPDATE_REPO', defaultValue: 'ccch1mneyyy/dsh-go');
 
 /// True when the release repository was overridden at build time (the root
-/// fork): the GitHub `releases` list is then asked before everything else, so
-/// dev/rc prereleases are discoverable alongside stable ones. The default
+/// fork): the GitHub `releases` list is then asked after the beta channel and
+/// before the manifests, so dev/rc prereleases are discoverable. The default
 /// build keeps the stable-only `releases/latest` behaviour.
 const forkRepo = String.fromEnvironment('DSH_UPDATE_REPO') != '' &&
     String.fromEnvironment('DSH_UPDATE_REPO') != 'ccch1mneyyy/dsh-go';
@@ -207,8 +203,8 @@ enum EndpointKind {
   /// GitHub REST `releases/latest` JSON.
   githubApi,
 
-/// GitHub REST `releases` list JSON (fork builds: prerelease discovery).
-githubReleasesList,
+  /// GitHub REST `releases` list JSON (fork builds: prerelease discovery).
+  githubReleasesList,
 
   /// An `update.json` manifest (release asset or self-hosted feed).
   manifest,
@@ -224,7 +220,7 @@ class UpdateEndpoint {
     this.headers = const {},
   });
 
-  /// Stable id, remembered when it works so the next check starts there.
+  /// Stable id, used to remember a working accelerator for equal versions.
   final String id;
   final EndpointKind kind;
   final Uri url;
@@ -235,26 +231,22 @@ class UpdateEndpoint {
   /// Sent with the request (the beta channel's token). Never printed.
   final Map<String, String> headers;
 
+  bool get isAccelerator => mirrorId != null && mirrorId != UpdateMirror.github.id;
+
   @override
   String toString() => '$id <$url>';
 }
 
 /// The ordered list of update sources.
 ///
-/// Metadata: the beta channel (beta builds only; always asked first, since a
-/// GitHub release can lag behind it) → our `update.json` → `update.json` on
-/// the latest release through each GitHub mirror, GitHub first → GitHub API.
-/// Downloads: the asset's own URL (the channel's, with its token, when the
-/// channel answered), then each mirror in order, our copy first. Apart from
-/// the channel and the API, whatever worked last time moves to the front, so
-/// a phone that can't reach one source stops waiting on it every time. The
-/// API stays last even then: anonymous calls get 60 an hour per IP, shared
-/// IPs often find them spent, and its answer carries no delta patches.
-/// A fork build (a non-default `DSH_UPDATE_REPO`) asks the GitHub `releases`
-/// list first — before the channel, the manifests and the `latest` API —
-/// because `releases/latest` serves stable releases only and would hide
-/// dev/rc prereleases; the list returns the newest usable release, stable
-/// or prerelease alike (drafts and unusable entries are skipped).
+/// Metadata ties prefer the beta channel, then our feed, then GitHub, then
+/// accelerators. A previously selected accelerator wins ties among accelerators.
+/// Downloads use the asset URL and its configured mirrors as before.
+/// A fork build (a non-default `DSH_UPDATE_REPO`, `Rakanrkk/dsh-Su` for the
+/// root APK) asks the GitHub `releases` list after the beta channel and before
+/// the manifests and the `latest` API. `releases/latest` serves stable
+/// releases only, so that list is what makes dev and rc prereleases visible.
+/// The root build clears `DSH_UPDATE_FEED`, so the upstream feed is not asked.
 class UpdateSources {
   const UpdateSources({
     this.channel,
@@ -268,9 +260,9 @@ class UpdateSources {
   final Uri? feed;
   final bool useGithubApi;
 
-/// Fork builds ([forkRepo]): ask the GitHub `releases` list first, so dev/rc
-/// prereleases are discoverable next to stable ones.
-final bool releasesList;
+  /// Fork builds ([forkRepo]): ask the GitHub `releases` list first, so dev/rc
+  /// prereleases are discoverable next to stable ones.
+  final bool releasesList;
 
   final List<UpdateMirror> mirrors;
 
@@ -297,9 +289,10 @@ final bool releasesList;
           url: githubReleasesApi,
           mirrorId: UpdateMirror.github.id,
         ),
-      ..._preferFirst(manifests, (e) => e.id == preferred),
+      ...manifests.where((e) => !e.isAccelerator),
       if (useGithubApi)
         UpdateEndpoint(id: 'api', kind: EndpointKind.githubApi, url: githubLatestApi, mirrorId: UpdateMirror.github.id),
+      ..._preferFirst(manifests.where((e) => e.isAccelerator).toList(), (e) => e.id == preferred),
     ];
   }
 

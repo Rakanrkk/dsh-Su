@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/runtime_state.dart';
 import '../../state/access_state.dart';
+import '../../state/android_features.dart';
 import '../../state/phone_state.dart';
 import '../access/access_pick_page.dart';
 import '../access/access_summary_page.dart';
@@ -119,8 +120,11 @@ class _AccessStepPageState extends ConsumerState<AccessStepPage> {
   Future<void> _walked() async {
     if (_walkedOnce) return;
     _walkedOnce = true;
-    await ref.read(accessReadingsProvider.notifier).refresh();
-    if (mounted) setState(() => _summary = true);
+    final readings = await ref.read(accessReadingsProvider.notifier).refresh();
+    if (!mounted) return;
+    // Nothing to sum up: 系统操作 alone asks the phone for nothing.
+    if (accessWalk(ref.read(accessSetupProvider).features ?? const {}, readings.vendor).isEmpty) return _finish();
+    setState(() => _summary = true);
   }
 
   /// 继续: what was picked goes on as the summary is left, so an item turned
@@ -221,10 +225,10 @@ class _AccessStepPageState extends ConsumerState<AccessStepPage> {
         rootRuntime: readings.rootRuntime,
       ).where((item) => item != AccessItem.storage || readings.storage != true).toList();
       page = _summary
-          ? AccessSummaryPage(
+          ?             AccessSummaryPage(
               key: const ValueKey('summary'),
               items: summaryItems,
-              voice: features.contains(AccessFeature.voice),
+              voice: features.contains(AccessFeature.voice) && accessVoiceDownloads(ref.watch(operatingSystemProvider)),
               onDone: () => unawaited(_finish()),
             )
           : AccessWalk(

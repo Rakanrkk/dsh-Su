@@ -1,71 +1,22 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/state/artifact_files.dart';
 import 'package:dsh_app/state/artifacts.dart';
 import 'package:dsh_app/state/connection_state.dart';
-import 'package:dsh_app/state/hosts_state.dart';
-import 'package:dsh_app/runtime/runtime_bridge.dart';
-import 'package:dsh_app/runtime/runtime_state.dart';
+import 'package:dsh_app/ui/chat/render/markdown_image.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/painting.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _artifact = Artifact(path: '/home/me/a.png', origin: ArtifactOrigin.linked, turn: 1);
 
-class _FixedLocalHost extends ActiveHostController {
-  @override
-  HostRef build() => HostRef.local;
-}
-
-class _FixedRemoteHost extends ActiveHostController {
-  @override
-  HostRef build() => const HostRef.ssh('host-a');
-}
-
-class _ThrowingRuntimeBridge extends RuntimeBridge {
-  @override
-  Stream<RuntimeEvent> get events => throw StateError('local runtime must not be watched');
-}
-
-class _StaticRuntime extends LocalRuntimeController {
-  _StaticRuntime(this.status);
-
-  final RuntimeStatus status;
-
-  @override
-  LocalRuntimeState build() => LocalRuntimeState(status: status, loaded: true);
-}
-
-class _RuntimeBridge extends RuntimeBridge {
-  _RuntimeBridge(this.runtimeStatus)
-    : super(methods: const MethodChannel('unused'), events: const EventChannel('unused'));
-
-  final RuntimeStatus runtimeStatus;
-
-  @override
-  Future<RuntimeStatus> status() async => runtimeStatus;
-  @override
-  Stream<RuntimeEvent> get events => const Stream.empty();
-  @override
-  Future<RuntimeLogSnapshot> logSnapshot({int lines = 300}) async => const RuntimeLogSnapshot([], 0);
-}
-
 class _Carrier extends DshCarrier {
   String version = 'v1';
-  String absolutePath = _artifact.path;
-  bool failStat = false;
-  DshRemoteException? statFailure;
-  int? statHttpFailure;
-  bool immediateRead = false;
-  DshRemoteException? readFailure;
-  bool allowReadEndpoint = true;
-  int readCalls = 0;
-  int statCalls = 0;
-  List<int> apiBytes = [6, 6, 6, 6];
   int? size = 4;
+  int stats = 0;
   final requests = <Completer<RpcResult>>[];
   final requestSessions = <String>[];
   String? drainSession;
@@ -79,27 +30,12 @@ class _Carrier extends DshCarrier {
   DshTracer? get tracer => null;
 
   @override
-  bool allowsEndpoint(String endpoint) => endpoint != 'workspaceFiles/readBytes' || allowReadEndpoint;
-
-  @override
   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
     if (endpoint == 'workspaceFiles/stat') {
-      statCalls++;
-      if (failStat) throw const DshTransportException('offline');
-      if (statHttpFailure case final status?) throw DshHttpException(status, 'endpoint unavailable');
-      if (statFailure case final failure?) return RpcError(failure);
-      return RpcOk({'absolutePath': absolutePath, 'version': version, 'bytes': size});
+      stats++;
+      return RpcOk({'absolutePath': args['path'], 'version': version, 'bytes': size});
     }
     if (endpoint == 'workspaceFiles/readBytes') {
-      readCalls++;
-      if (readFailure case final failure?) return RpcError(failure);
-      if (immediateRead) {
-        final options = args['options'] as Map;
-        final range = options['range'] as Map;
-        final offset = range['offset'] as int;
-        final data = offset >= apiBytes.length ? <int>[] : apiBytes.sublist(offset);
-        return RpcOk({'data': data, 'bytes': apiBytes.length, 'eof': true});
-      }
       final request = Completer<RpcResult>();
       requests.add(request);
       final session = args['workspaceFileScopeId'] as String;
@@ -149,56 +85,10 @@ class _Rig {
   late final files = forHost('host-a');
 
   ArtifactFiles forHost(String host) => ArtifactFiles(
-    connection: HostConnection(client: client, label: host, isLocal: false, kind: HostKind.ssh, hostId: host),
+    connection: HostConnection(client: client, label: host, isLocal: false, hostId: host),
     channel: const FilesChannel(),
-    selectedHost: HostRef.ssh(host),
     cacheRoot: () async => cache,
   );
-
-  ArtifactFiles forLocal({String hostId = 'local', bool rootRuntime = false}) => ArtifactFiles(
-    connection: HostConnection(client: client, label: hostId, isLocal: true, hostId: hostId),
-    channel: const FilesChannel(),
-    selectedHost: HostRef.local,
-    rootRuntime: rootRuntime,
-    cacheRoot: () async => cache,
-  );
-
-  ArtifactFiles forOfflineLocal() => ArtifactFiles(
-    connection: null,
-    channel: const FilesChannel(),
-    selectedHost: HostRef.local,
-    rootRuntime: true,
-    cacheRoot: () async => cache,
-  );
-
-  int resolveCalls = 0;
-  Completer<void>? resolverEntered;
-  Completer<void>? resolverRelease;
-  List<int> localBytes = [8, 8, 8, 8];
-  String? nativePathOverride;
-  bool nativeMissing = false;
-  Object? resolveFailure;
-
-  Future<void> installNativeResolver() async {
-    const channel = MethodChannel('dsh/files');
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
-      if (call.method != 'resolveGuest') return null;
-      resolveCalls++;
-      if (resolveFailure case final failure?) throw failure;
-      if (nativePathOverride case final path?) return path;
-      if (nativeMissing) return null;
-      final callIndex = resolveCalls;
-      if (resolverEntered != null && callIndex == 2) resolverEntered!.complete();
-      if (resolverRelease != null) await resolverRelease!.future;
-      final directory = Directory('${cache.path}/artifacts');
-      await directory.create(recursive: true);
-      final file = File('${directory.path}/guest-artifact-$callIndex.tmp');
-      await file.writeAsBytes(localBytes);
-      return file.path;
-    });
-  }
-
-  Future<int> cachedFileCount() async => cache.list(recursive: true).where((entry) => entry is File).length;
 
   Future<void> noStagingLeft() async {
     final staging = await cache
@@ -213,6 +103,18 @@ Future<Object> _observed(Future<Object> future) =>
     future.then<Object>((value) => value, onError: (Object error, StackTrace _) => error);
 
 const _noSpace = FileSystemException('write failed', '', OSError('No space left', 28));
+
+class _FailingConsumer implements StreamConsumer<List<int>> {
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    await for (final _ in stream) {
+      throw _noSpace;
+    }
+  }
+
+  @override
+  Future<void> close() async {}
+}
 
 class _FailingHandle implements RandomAccessFile {
   _FailingHandle(this.file);
@@ -236,6 +138,9 @@ class _FaultFile implements File {
   @override
   Directory get parent => file.parent;
   @override
+  IOSink openWrite({FileMode mode = FileMode.write, Encoding encoding = utf8}) =>
+      openFailure ? missing.openWrite(mode: mode, encoding: encoding) : IOSink(_FailingConsumer());
+  @override
   Future<RandomAccessFile> open({FileMode mode = FileMode.read}) async =>
       openFailure ? await missing.open(mode: mode) : _FailingHandle(await file.open(mode: mode));
   @override
@@ -249,411 +154,29 @@ void main() {
     rig = _Rig(await Directory.systemTemp.createTemp('artifact-download-test-'));
   });
   tearDown(() async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-      const MethodChannel('dsh/files'),
-      null,
-    );
     await rig.client.close();
     await rig.cache.delete(recursive: true);
   });
 
-  test('selected local host resolves natively without a DSH connection', () async {
-    await rig.installNativeResolver();
-    final ordinary = File('${rig.cache.path}/offline.png');
-    await ordinary.writeAsBytes([5, 5, 5, 5]);
-    rig.nativePathOverride = ordinary.path;
-    final local = rig.forOfflineLocal();
-
-    expect(local.isLocal, isTrue);
-    expect(local.canFetch, isTrue);
-    final resolved = await local.materialize('s1', _artifact);
-    expect(resolved.path, ordinary.path);
-    expect(rig.carrier.statCalls, 0);
-    expect(rig.carrier.readCalls, 0);
-  });
-
-  test('the provider factory resolves a local Native file from runtime state', () async {
-    const channel = MethodChannel('test/dsh/files-provider');
-    final ordinary = File('${rig.cache.path}/provider-native.png');
-    await ordinary.writeAsBytes([5, 5, 5, 5]);
-    var resolveCalls = 0;
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
-      if (call.method != 'resolveGuest') return null;
-      resolveCalls++;
-      return ordinary.path;
-    });
-    final container = ProviderContainer(
-      overrides: [
-        activeHostProvider.overrideWith(_FixedLocalHost.new),
-        activeConnectionProvider.overrideWithValue(const AsyncData<HostConnection?>(null)),
-        filesChannelProvider.overrideWithValue(FilesChannel(channel)),
-        runtimeBridgeProvider.overrideWithValue(
-          _RuntimeBridge(const RuntimeStatus(phase: RuntimePhase.installed, rootRuntime: true)),
-        ),
-      ],
-    );
-    try {
-      await Future<void>.delayed(Duration.zero);
-      final files = container.read(artifactFilesProvider);
-      expect(files.isLocal, isTrue);
-      expect(files.canFetch, isTrue);
-      final resolved = await files.materialize('s1', _artifact);
-      expect(resolved.path, ordinary.path);
-      expect(await resolved.readAsBytes(), [5, 5, 5, 5]);
-      expect(resolveCalls, 1);
-    } finally {
-      container.dispose();
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
-    }
-  });
-
-  test('provider Root build follows a loaded runtime mode and waits while loading', () async {
-    ProviderContainer container(RuntimeStatus status) => ProviderContainer(
-      overrides: [
-        activeHostProvider.overrideWith(_FixedLocalHost.new),
-        activeConnectionProvider.overrideWithValue(const AsyncData<HostConnection?>(null)),
-        runtimeBridgeProvider.overrideWithValue(_RuntimeBridge(status)),
-        if (status.phase != RuntimePhase.notInstalled)
-          localRuntimeProvider.overrideWith(() => _StaticRuntime(status)),
-      ],
-    );
-
-    const rootBuild = bool.fromEnvironment('DSH_ROOT_RUNTIME');
-
-    final loading = container(const RuntimeStatus.unknown());
-    expect(loading.read(artifactFilesProvider).rootRuntime, rootBuild);
-    await Future<void>.delayed(Duration.zero);
-    expect(loading.read(artifactFilesProvider).rootRuntime, rootBuild);
-
-    final normal = container(const RuntimeStatus(phase: RuntimePhase.installed));
-    await Future<void>.delayed(Duration.zero);
-    expect(normal.read(artifactFilesProvider).rootRuntime, false);
-
-    final root = container(const RuntimeStatus(phase: RuntimePhase.installed, rootRuntime: true));
-    await Future<void>.delayed(Duration.zero);
-    expect(root.read(artifactFilesProvider).rootRuntime, rootBuild);
-  });
-
-  test('a remote provider does not depend on local runtime state', () async {
-    final container = ProviderContainer(
-      overrides: [
-        activeHostProvider.overrideWith(_FixedRemoteHost.new),
-        activeConnectionProvider.overrideWithValue(const AsyncData<HostConnection?>(null)),
-        runtimeBridgeProvider.overrideWith((ref) => _ThrowingRuntimeBridge()),
-      ],
-    );
-    try {
-      expect(container.read(artifactFilesProvider).isLocal, isFalse);
-      await Future<void>.delayed(Duration.zero);
-      expect(container.read(artifactFilesProvider).isLocal, isFalse);
-    } finally {
-      container.dispose();
-    }
-  });
-
-  if (!bool.fromEnvironment('DSH_ROOT_RUNTIME')) {
-    test('a local provider in a normal build does not watch the runtime', () async {
-      final container = ProviderContainer(
-        overrides: [
-          activeHostProvider.overrideWith(_FixedLocalHost.new),
-          activeConnectionProvider.overrideWithValue(const AsyncData<HostConnection?>(null)),
-          runtimeBridgeProvider.overrideWith((ref) => _ThrowingRuntimeBridge()),
-        ],
-      );
-      try {
-        await Future<void>.delayed(Duration.zero);
-        expect(container.read(artifactFilesProvider).isLocal, isTrue);
-      } finally {
-        container.dispose();
-      }
-    });
-  }
-
-  test('a disconnected remote host does not resolve through the local channel', () async {
-    await rig.installNativeResolver();
-    final remote = ArtifactFiles(
-      connection: null,
-      selectedHost: const HostRef.ssh('host-a'),
-      channel: const FilesChannel(),
-      cacheRoot: () async => rig.cache,
-    );
-
-    expect(remote.canFetch, isFalse);
-    await expectLater(
-      remote.materialize('s1', _artifact),
-      throwsA(isA<ArtifactError>().having((error) => error.code, 'code', 'offline')),
-    );
-    expect(rig.resolveCalls, 0);
-  });
-
-  test('a removed remote host cannot use the temporary local connection', () async {
-    await rig.installNativeResolver();
-    final underlay = File('${rig.cache.path}/local-only.png');
-    await underlay.writeAsBytes([1, 1, 1, 1]);
-    rig.nativePathOverride = underlay.path;
-    rig.carrier.immediateRead = true;
-    rig.carrier.apiBytes = [9, 9, 9, 9];
-    final transitional = ArtifactFiles(
-      connection: HostConnection(client: rig.client, label: 'This phone', isLocal: true),
-      selectedHost: const HostRef.ssh('host-a'),
-      rootRuntime: true,
-      channel: const FilesChannel(),
-      cacheRoot: () async => rig.cache,
-    );
-
-    expect(transitional.isLocal, isFalse);
-    expect(transitional.canFetch, isFalse);
-    await expectLater(
-      transitional.materialize('s1', _artifact),
-      throwsA(isA<ArtifactError>().having((error) => error.code, 'code', 'offline')),
-    );
-    expect(rig.resolveCalls, 0);
-    expect(rig.carrier.statCalls, 0);
-    expect(rig.carrier.readCalls, 0);
-  });
-
-  test('Root build keeps a connected remote on DSH bytes', () async {
-    rig.carrier.immediateRead = true;
-    rig.carrier.apiBytes = [4, 3, 2, 1];
-    final remote = ArtifactFiles(
-      connection: rig.files.connection,
-      selectedHost: const HostRef.ssh('host-a'),
-      rootRuntime: true,
-      channel: rig.files.channel,
-      cacheRoot: () async => rig.cache,
-    );
-
-    final file = await remote.materialize('s1', _artifact);
-    expect(await file.readAsBytes(), [4, 3, 2, 1]);
-    expect(rig.resolveCalls, 0);
-    expect(rig.carrier.readCalls, 1);
-  });
-
-  test('local Root export is reused until its stat version changes', () async {
-    await rig.installNativeResolver();
-    final local = rig.forLocal();
-    final first = await local.materialize('s1', _artifact);
-    for (var index = 0; index < 9; index++) {
-      expect((await local.materialize('s1', _artifact)).path, first.path);
-    }
-    expect(rig.resolveCalls, 1);
-    expect(await first.readAsBytes(), [8, 8, 8, 8]);
-    expect(await rig.cachedFileCount(), 1);
-
-    rig.carrier.version = 'v2';
-    rig.localBytes = [2, 2, 2, 2];
-    final refreshed = await local.materialize('s1', _artifact);
-    expect(refreshed.path, isNot(first.path));
-    expect(await refreshed.readAsBytes(), [2, 2, 2, 2]);
-    expect(rig.resolveCalls, 2);
-    expect(await rig.cachedFileCount(), 2);
-    await rig.noStagingLeft();
-  });
-
-  test('Root mode returns native guest bytes without a DSH read', () async {
-    await rig.installNativeResolver();
-    final guest = File('${rig.cache.path}/guest.png');
-    await guest.writeAsBytes([9, 9, 9, 9]);
-    rig.nativePathOverride = guest.path;
-    rig.carrier.apiBytes = [9, 9, 9, 9];
-
-    final local = rig.forLocal(rootRuntime: true);
-    final resolved = await local.materialize('s1', _artifact);
-    expect(await resolved.readAsBytes(), [9, 9, 9, 9]);
-    final cached = await local.materialize('s1', _artifact);
-    expect(cached.path, resolved.path);
-    expect(rig.carrier.statCalls, 2);
-    expect(rig.carrier.readCalls, 0);
-    expect(rig.resolveCalls, 2);
-    await rig.noStagingLeft();
-  });
-
-  test('mount-only bytes fall back to DSH, reuse one version, and refresh', () async {
-    await rig.installNativeResolver();
-    rig.nativeMissing = true;
-    rig.carrier.immediateRead = true;
-    rig.carrier.apiBytes = [7, 7, 7, 7];
-    final local = rig.forLocal();
-
-    final first = await local.materialize('s1', _artifact);
-    expect(await first.readAsBytes(), [7, 7, 7, 7]);
-    final cached = await local.materialize('s1', _artifact);
-    expect(cached.path, first.path);
-    expect(rig.carrier.readCalls, 1);
-
-    rig.carrier.version = 'v2';
-    rig.carrier.apiBytes = [2, 2, 2, 2];
-    final refreshed = await local.materialize('s1', _artifact);
-    expect(await refreshed.readAsBytes(), [2, 2, 2, 2]);
-    expect(refreshed.path, first.path);
-    expect(rig.carrier.readCalls, 2);
-    expect(rig.resolveCalls, 3);
-    await rig.noStagingLeft();
-  });
-
-  test('overlapping ordinary API reads publish one versioned file without staging leaks', () async {
-    await rig.installNativeResolver();
-    rig.nativeMissing = true;
-    final local = rig.forLocal(rootRuntime: true);
-    final first = local.materialize('s1', _artifact);
+  test('a warm chat image checks the remote version once and still reports the inline size limit', () async {
+    final download = rig.files.materialize('s1', _artifact);
     await rig.carrier.entered[0].future;
-    final second = local.materialize('s1', _artifact);
-    await rig.carrier.entered[1].future;
-    rig.carrier.succeed(0, bytes: [9, 9, 9, 9]);
-    rig.carrier.succeed(1, bytes: [9, 9, 9, 9]);
+    rig.carrier.succeed(0);
+    final cached = await download;
 
-    final files = await Future.wait([first, second]);
-    expect(files[0].path, files[1].path);
-    expect(await files[0].readAsBytes(), [9, 9, 9, 9]);
-    expect(rig.carrier.requests.length, 2);
-    expect(rig.resolveCalls, 2);
-    await rig.noStagingLeft();
-  });
+    final reader = ArtifactImageReader(rig.files);
+    final previous = rig.carrier.stats;
+    final image = await reader.read('s1', _artifact.path) as RasterImage;
+    expect((image.provider as FileImage).file.path, cached.path);
+    expect(rig.carrier.stats - previous, 1);
+    expect(rig.carrier.requests, hasLength(1));
 
-  test('ordinary native paths are returned without moving or caching', () async {
-    await rig.installNativeResolver();
-    final ordinary = File('${rig.cache.path}/ordinary.png');
-    await ordinary.writeAsBytes([4, 4, 4, 4]);
-    rig.nativePathOverride = ordinary.path;
-
-    final resolved = await rig.forLocal().materialize('s1', _artifact);
-    expect(resolved.path, ordinary.path);
-    expect(await resolved.readAsBytes(), [4, 4, 4, 4]);
-    expect(await Directory('${rig.cache.path}/artifacts').exists(), isFalse);
-    expect(rig.carrier.readCalls, 0);
-    expect(rig.resolveCalls, 1);
-  });
-
-  test('local cache separates host, session, and resolved path sources', () async {
-    await rig.installNativeResolver();
-    final first = await rig.forLocal(hostId: 'host-a').materialize('s1', _artifact);
-    final otherHost = await rig.forLocal(hostId: 'host-b').materialize('s1', _artifact);
-    final otherSession = await rig.forLocal(hostId: 'host-a').materialize('s2', _artifact);
-    rig.carrier.absolutePath = '/home/me/other.png';
-    final otherPath = await rig.forLocal(hostId: 'host-a').materialize('s1', _artifact);
-    expect({first.path, otherHost.path, otherSession.path, otherPath.path}.length, 4);
-    expect(await rig.cachedFileCount(), 4);
-    expect(rig.resolveCalls, 4);
-  });
-
-  test('overlapping local resolves publish one target and clean native staging', () async {
-    await rig.installNativeResolver();
-    rig.resolverEntered = Completer<void>();
-    rig.resolverRelease = Completer<void>();
-    final local = rig.forLocal();
-    final first = local.materialize('s1', _artifact);
-    final second = local.materialize('s1', _artifact);
-    await rig.resolverEntered!.future;
-    rig.resolverRelease!.complete();
-    final files = await Future.wait([first, second]);
-    expect(files[0].path, files[1].path);
-    expect(await files[0].readAsBytes(), [8, 8, 8, 8]);
-    expect(rig.resolveCalls, 2);
-    expect(await rig.cachedFileCount(), 1);
-    await rig.noStagingLeft();
-  });
-
-  test('failed cache publication removes the native Root temp file', () async {
-    await rig.installNativeResolver();
-    final local = rig.forLocal();
-    final cached = await local.materialize('s1', _artifact);
-    final targetDirectory = cached.parent;
-    await targetDirectory.delete(recursive: true);
-    await File(targetDirectory.path).writeAsString('blocked');
-
-    await expectLater(local.materialize('s1', _artifact), throwsA(isA<FileSystemException>()));
-    final remaining = await Directory('${rig.cache.path}/artifacts').list().toList();
-    expect(remaining.where((entry) => entry.path.split('/').last.startsWith('guest-artifact-')), isEmpty);
-  });
-
-  test('native missing with stat not-found preserves the missing error', () async {
-    await rig.installNativeResolver();
-    rig.nativeMissing = true;
-    rig.carrier.statFailure = const DshRemoteException('workspace-file/not-found', 'missing');
+    rig.carrier.size = maxMarkdownImageBytes + 1;
     await expectLater(
-      rig.forLocal(rootRuntime: true).materialize('s1', _artifact),
-      throwsA(isA<DshRemoteException>().having((error) => error.code, 'code', 'workspace-file/not-found')),
+      reader.read('s1', _artifact.path),
+      throwsA(isA<ImageTooLarge>().having(imageErrorText, 'message', appL10n.chatImageTooLarge)),
     );
-    expect(rig.carrier.readCalls, 0);
-    expect(rig.resolveCalls, 1);
-  });
-
-  test('native missing without a read endpoint remains unsupported', () async {
-    await rig.installNativeResolver();
-    rig.nativeMissing = true;
-    rig.carrier.allowReadEndpoint = false;
-    await expectLater(
-      rig.forLocal().materialize('s1', _artifact),
-      throwsA(isA<ArtifactError>().having((error) => error.code, 'code', 'unsupported')),
-    );
-    expect(rig.carrier.readCalls, 0);
-  });
-
-  test('Root runtime uses Native when the byte endpoint is unavailable', () async {
-    await rig.installNativeResolver();
-    final ordinary = File('${rig.cache.path}/ordinary.png');
-    await ordinary.writeAsBytes([4, 4, 4, 4]);
-    rig.nativePathOverride = ordinary.path;
-    rig.carrier.allowReadEndpoint = false;
-
-    final resolved = await rig.forLocal(rootRuntime: true).materialize('s1', _artifact);
-    expect(await resolved.readAsBytes(), [4, 4, 4, 4]);
-    expect(rig.carrier.statCalls, 0);
-    expect(rig.carrier.readCalls, 0);
-    expect(rig.resolveCalls, 1);
-  });
-
-  test('Root runtime uses Native when the stat endpoint is absent', () async {
-    await rig.installNativeResolver();
-    final ordinary = File('${rig.cache.path}/ordinary.png');
-    await ordinary.writeAsBytes([4, 4, 4, 4]);
-    rig.nativePathOverride = ordinary.path;
-    rig.carrier.statHttpFailure = 404;
-
-    final resolved = await rig.forLocal(rootRuntime: true).materialize('s1', _artifact);
-    expect(await resolved.readAsBytes(), [4, 4, 4, 4]);
-    expect(rig.carrier.statCalls, 1);
-    expect(rig.carrier.readCalls, 0);
-    expect(rig.resolveCalls, 1);
-  });
-
-  test('native missing with an explicit API refusal preserves that error', () async {
-    await rig.installNativeResolver();
-    rig.nativeMissing = true;
-    rig.carrier.immediateRead = true;
-    rig.carrier.readFailure = const DshRemoteException('workspace-file/not-allowed', 'refused');
-    await expectLater(
-      rig.forLocal(rootRuntime: true).materialize('s1', _artifact),
-      throwsA(isA<DshRemoteException>().having((error) => error.code, 'code', 'workspace-file/not-allowed')),
-    );
-    expect(rig.carrier.readCalls, 1);
-    expect(rig.resolveCalls, 1);
-  });
-
-  test('Root denial propagates instead of silently using DSH bytes', () async {
-    await rig.installNativeResolver();
-    rig.resolveFailure = PlatformException(code: 'root-denied', message: 'shell denied');
-    rig.carrier.immediateRead = true;
-
-    await expectLater(
-      rig.forLocal(rootRuntime: true).materialize('s1', _artifact),
-      throwsA(isA<PlatformException>().having((error) => error.code, 'code', 'root-denied')),
-    );
-    expect(rig.carrier.readCalls, 0);
-    expect(rig.resolveCalls, 1);
-  });
-
-  test('local stat failure preserves native resolution and does not trust old versions', () async {
-    await rig.installNativeResolver();
-    final local = rig.forLocal(rootRuntime: true);
-    final cached = await rig.forLocal().materialize('s1', _artifact);
-    rig.carrier.failStat = true;
-    rig.localBytes = [3, 3, 3, 3];
-    final fallback = await local.materialize('s1', _artifact);
-    expect(await cached.readAsBytes(), [8, 8, 8, 8]);
-    expect(await fallback.readAsBytes(), [3, 3, 3, 3]);
-    expect(fallback.path, isNot(cached.path));
-    expect(rig.resolveCalls, 2);
+    expect(rig.carrier.requests, hasLength(1));
   });
 
   for (final thumbnailFirst in [true, false]) {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/speech/voice_cloud.dart';
 import 'package:dsh_app/runtime/runtime_bridge.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/attachments.dart';
@@ -9,6 +10,7 @@ import 'package:dsh_app/state/balance_state.dart';
 import 'package:dsh_app/state/chat_state.dart';
 import 'package:dsh_app/state/commands_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/features_state.dart' show agentPresetsProvider, permissionStateProvider;
 import 'package:dsh_app/state/models_state.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
@@ -134,7 +136,15 @@ class FakeChatController extends ChatController {
   void emit(ChatState next) => state = next;
 
   @override
-  Future<bool> send(String text, {List<DraftAttachment> attachments = const [], SendMode mode = SendMode.now}) async {
+  Future<bool> send(
+    String text, {
+    List<DraftAttachment> attachments = const [],
+    SendMode mode = SendMode.now,
+    bool verbatim = false,
+    String? originalRequestId,
+    Future<bool> Function(String requestId)? beforeDeliver,
+    bool Function()? deliveryAllowed,
+  }) async {
     sent.add(text);
     sentAttachments.add(attachments);
     sentModes.add(mode);
@@ -285,7 +295,7 @@ class FakeSessions extends SessionsController {
   Future<List<SessionSummary>> build() async => listed;
 
   @override
-  Future<String> create() async {
+  Future<String> create({bool autoApprove = true}) async {
     creates++;
     return created;
   }
@@ -380,6 +390,7 @@ class ChatHarness {
     this.catalog,
     this.runtime,
     this.extra = const [],
+    this.newChatCatalogs = false,
     FakePicker? picker,
   }) : sessions = FakeSessions(created: created),
        picker = picker ?? FakePicker();
@@ -397,6 +408,11 @@ class ChatHarness {
   /// Overrides of providers the harness leaves alone (the active host, updates).
   final List<Override> extra;
   final FakePicker picker;
+
+  /// Let the new-chat preset/permission chips read the Host's catalogs.
+  /// Off by default: suites that script their Host's traffic must not leave
+  /// catalog requests in flight (test/chat/new_chat_options_test.dart opts in).
+  final bool newChatCatalogs;
   final controllers = <String, FakeChatController>{};
   final balanceRequests = <String>[];
 
@@ -420,11 +436,19 @@ class ChatHarness {
     }),
     attachmentPickerProvider.overrideWithValue(picker),
     settingsProvider.overrideWith(() => TestSettings(settings)),
+    // The test key must not send dictation to DeepSeek: the phone's and the
+    // engine's recognizers as before (test/speech covers the cloud ones).
+    voiceCloudProvider.overrideWithValue((_) async => null),
+    voiceCloudLikelyProvider.overrideWithValue(() => false),
     balanceFetcherProvider.overrideWithValue((key) async {
       balanceRequests.add(key);
       return balance;
     }),
     hostCommandsProvider.overrideWith((ref, sessionId) async => testHostCommands),
+    if (!newChatCatalogs) ...[
+      agentPresetsProvider.overrideWith((ref) async => null),
+      permissionStateProvider.overrideWith((ref, sessionId) async => null),
+    ],
     sessionUsageProvider.overrideWith2((id) => FakeUsage(id, usage[id] ?? SessionUsage.empty)),
     sessionsProvider.overrideWith(() => sessions),
     currentSessionProvider.overrideWith(() => FixedSession(session)),

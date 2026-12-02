@@ -7,6 +7,7 @@ import java.io.FileOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.zip.GZIPInputStream
 import org.tukaani.xz.XZInputStream
@@ -33,6 +34,8 @@ import org.tukaani.xz.XZInputStream
 class TarExtractor(
     private val root: File,
     private val applyOwner: (file: File, uid: Long, gid: Long) -> Unit = { _, _, _ -> },
+    /** Layered extracts chown once, after every archive and the group-name edit. */
+    private val deferOwners: Boolean = false,
     private val onProgress: (compressedRead: Long) -> Unit,
 ) {
     private class CountingStream(input: InputStream, private val onRead: (Long) -> Unit) : FilterInputStream(input) {
@@ -81,12 +84,16 @@ class TarExtractor(
         }
         // Directory modes last, so read-only directories can still be populated.
         for ((dir, mode) in deferredDirModes.asReversed()) chmod(dir, mode)
-        // Numeric ownership last of all, children before parents: handing a
-        // directory to its archived owner earlier would lock the app UID out of
-        // the remaining writes and reads (e.g. a 0600 file used as a hardlink
-        // source, or the final chmods above).
+        deferredDirModes.clear()
+        if (!deferOwners) applyDeferredOwners()
+    }
+
+    /** Children before parents. A re-homed parent or a vanished target aborts the extract. */
+    fun applyDeferredOwners() {
         val stagingRoot = rootCanonical
-        for ((file, uid, gid) in deferredOwners.asReversed()) {
+        val owners = deferredOwners.toList()
+        deferredOwners.clear()
+        for ((file, uid, gid) in owners.asReversed()) {
             // Re-validate against the filesystem now: an archive or outside actor
             // may have redefined a parent since the record was enqueued (resolve()
             // only saw enqueue-time state). Only the parent chain is canonicalised
@@ -264,21 +271,39 @@ class TarExtractor(
         return String(buf, 0, end, Charsets.UTF_8)
     }
 
+    /** Writes [size] bytes; file-aligned 4 KiB runs of zeros (the blanked DWARF in node and ORT) become holes. */
     private fun copyExactly(input: InputStream, out: FileOutputStream, size: Long) {
         val buf = copyBuffer
+        val channel = out.channel
         var left = size
         while (left > 0) {
-            val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-            if (n < 0) throw IOException("truncated tar entry")
-            out.write(buf, 0, n)
-            left -= n
+            val len = minOf(buf.size.toLong(), left).toInt()
+            if (!readFully(input, buf, len)) throw IOException("truncated tar entry")
+            var written = 0
+            var block = 0
+            while (block + PAGE <= len) {
+                if (zeros(buf, block)) {
+                    if (block > written) out.write(buf, written, block - written)
+                    channel.position(channel.position() + PAGE)
+                    written = block + PAGE
+                }
+                block += PAGE
+            }
+            if (len > written) out.write(buf, written, len - written)
+            left -= len
         }
+        if (channel.size() < size) channel.write(ByteBuffer.wrap(ByteArray(1)), size - 1) // trailing hole
     }
 
-    private fun readFully(input: InputStream, buf: ByteArray): Boolean {
+    private fun zeros(buf: ByteArray, from: Int): Boolean {
+        for (i in from until from + PAGE) if (buf[i].toInt() != 0) return false
+        return true
+    }
+
+    private fun readFully(input: InputStream, buf: ByteArray, len: Int = buf.size): Boolean {
         var off = 0
-        while (off < buf.size) {
-            val n = input.read(buf, off, buf.size - off)
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
             if (n < 0) {
                 if (off == 0) return false
                 throw IOException("truncated tar block")
@@ -302,5 +327,6 @@ class TarExtractor(
 
     companion object {
         private const val BLOCK = 512
+        private const val PAGE = 4096
     }
 }

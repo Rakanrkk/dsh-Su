@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../l10n/l10n.dart';
 import '../remote/link_status.dart';
 import '../remote/relay/dsh_remote_backend.dart';
+import 'android_features.dart';
 import 'app_info.dart';
 import '../remote/relay/relay_backend.dart';
 import '../remote/relay/webrtc_peer.dart';
@@ -93,10 +95,11 @@ final secretStoreProvider = Provider<SecretStore>((ref) => SecureSecretStore());
 // ── Saved SSH hosts ──────────────────────────────────────────────────────────
 
 class HostsState {
-  const HostsState({this.ssh = const [], this.loaded = false});
+  const HostsState({this.ssh = const [], this.loaded = false, this.readError});
 
   final List<SshHostConfig> ssh;
   final bool loaded;
+  final AsyncError<Never>? readError;
 
   SshHostConfig? sshById(String id) {
     for (final h in ssh) {
@@ -111,31 +114,47 @@ class HostsController extends Notifier<HostsState> {
   static const prefsKey = 'remote_ssh_hosts';
 
   SecretStore get _secrets => ref.read(secretStoreProvider);
-  late Future<void> _loaded;
+  Future<void>? _loadAttempt;
 
   @override
   HostsState build() {
-    _loaded = _load();
+    _loadAttempt = _load();
     return const HostsState();
   }
 
-  /// Completes once the saved list has been read (writes wait for it, so an
-  /// early save can't clobber what's on disk).
-  Future<void> get ready => _loaded;
+  /// Shares the current read. A failed read is retried on the next request.
+  Future<void> get ready => _loadAttempt ??= _load();
 
   Future<void> _load() async {
+    final owner = ref;
+    final String? raw;
+    try {
+      raw = (await SharedPreferences.getInstance()).getString(prefsKey);
+    } catch (error, stack) {
+      // An unreadable store may still contain hosts. Keep that distinct from a missing host.
+      if (owner.mounted) {
+        _loadAttempt = null;
+        state = HostsState(readError: AsyncError(error, stack));
+      }
+      return;
+    }
+
     var hosts = const <SshHostConfig>[];
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(prefsKey);
       if (raw != null) {
         final list = jsonDecode(raw);
         if (list is List) hosts = list.map(SshHostConfig.fromJson).whereType<SshHostConfig>().toList();
       }
     } catch (_) {
-      // No preferences backend (tests) or a corrupt entry: start empty.
+      // Keep the existing fallback for corrupt JSON in a readable store.
     }
-    state = HostsState(ssh: hosts, loaded: true);
+    if (owner.mounted) state = HostsState(ssh: hosts, loaded: true);
+  }
+
+  Future<bool> _waitForSnapshot() async {
+    final owner = ref;
+    await ready;
+    return owner.mounted && state.loaded;
   }
 
   Future<bool> _persist(List<SshHostConfig> hosts) async {
@@ -154,7 +173,11 @@ class HostsController extends Notifier<HostsState> {
   /// Returns the preferences write result. A false result does not undo the
   /// in-memory config or any completed secret operations.
   Future<bool> saveSsh(SshHostConfig config, {SshSecrets? secrets}) async {
-    await _loaded;
+    if (!await _waitForSnapshot()) return false;
+    return _saveLoaded(config, secrets: secrets);
+  }
+
+  Future<bool> _saveLoaded(SshHostConfig config, {SshSecrets? secrets}) async {
     ref.read(readListCredentialEpochProvider.notifier).advance();
     if (secrets != null) await _writeSecrets(config, secrets);
     final hosts = [...state.ssh];
@@ -186,13 +209,21 @@ class HostsController extends Notifier<HostsState> {
       await put(SshSecrets.passphraseKey(id), secrets.passphrase);
       await _secrets.delete(SshSecrets.passwordKey(id));
     }
+    // A failure writing the credential the person just entered must be
+    // reported as that failure, not hidden behind unrelated token cleanup.
+    await put(
+      SshSecrets.attachTokenKey(id),
+      config.dshMode == SshDshMode.attachOnly ? secrets.attachToken?.trim() : null,
+    );
   }
 
-  Future<SshSecrets> loadSecrets(String id) async {
+  /// Editors need a complete read before writing the loaded credentials back.
+  Future<SshSecrets> loadSecrets(String id, {bool throwOnReadError = false}) async {
     Future<String?> get(String key) async {
       try {
         return await _secrets.read(key);
       } catch (_) {
+        if (throwOnReadError) rethrow;
         return null;
       }
     }
@@ -201,33 +232,43 @@ class HostsController extends Notifier<HostsState> {
       password: await get(SshSecrets.passwordKey(id)),
       privateKey: await get(SshSecrets.privateKeyKey(id)),
       passphrase: await get(SshSecrets.passphraseKey(id)),
+      attachToken: await get(SshSecrets.attachTokenKey(id)),
     );
   }
 
   /// Removes the host and its secrets; switches back to 本机 if it was active.
-  Future<void> removeSsh(String id) async {
-    await _loaded;
-    await _persist([...state.ssh.where((h) => h.id != id)]);
-    for (final key in [SshSecrets.passwordKey(id), SshSecrets.privateKeyKey(id), SshSecrets.passphraseKey(id)]) {
+  /// Returns whether the host list was saved; credential cleanup remains best effort.
+  Future<bool> removeSsh(String id) async {
+    if (!await _waitForSnapshot()) return false;
+    final saved = await _persist([...state.ssh.where((h) => h.id != id)]);
+    for (final key in [
+      SshSecrets.passwordKey(id),
+      SshSecrets.privateKeyKey(id),
+      SshSecrets.passphraseKey(id),
+      SshSecrets.attachTokenKey(id),
+    ]) {
       try {
         await _secrets.delete(key);
       } catch (_) {}
     }
     unawaited(ref.read(activeHostProvider.notifier).forget((h) => h == HostRef.ssh(id)));
+    return saved;
   }
 
   /// Trust on first use: remembers the key the person accepted.
   Future<void> pinHostKey(String id, PresentedHostKey key) async {
+    if (!await _waitForSnapshot()) return;
     final host = state.sshById(id);
     if (host == null) return;
-    await saveSsh(host.copyWith(hostKeyType: () => key.type, hostKeyFingerprint: () => key.fingerprint));
+    await _saveLoaded(host.copyWith(hostKeyType: () => key.type, hostKeyFingerprint: () => key.fingerprint));
   }
 
   /// Forgets the pinned key (after the person confirmed the machine changed).
   Future<void> resetHostKey(String id) async {
+    if (!await _waitForSnapshot()) return;
     final host = state.sshById(id);
     if (host == null) return;
-    await saveSsh(host.copyWith(hostKeyType: () => null, hostKeyFingerprint: () => null));
+    await _saveLoaded(host.copyWith(hostKeyType: () => null, hostKeyFingerprint: () => null));
   }
 }
 
@@ -367,7 +408,7 @@ final activeHostProvider = NotifierProvider<ActiveHostController, HostRef>(Activ
 // ── DSH Remote (relay) account ───────────────────────────────────────────────
 
 /// The DSH Remote server: null for the hosted dsh.r2049.cn, else a
-/// self-hosted origin (an advanced option; it signs in with email + password).
+/// self-hosted origin with its own sign-in methods.
 class RelayServerController extends Notifier<String?> {
   static const prefsKey = 'remote_relay_server';
   bool _touched = false;
@@ -398,19 +439,64 @@ class RelayServerController extends Notifier<String?> {
   }
 
   /// Back to dsh.r2049.cn (each server keeps its own sign-in).
-  Future<void> useDefault() async {
-    await _set(null);
-    ref.invalidate(relayAccountProvider);
-  }
+  Future<void> useDefault() => ref.read(_relayServerActionsProvider).useDefault();
+
+  /// Switches to [server] after the person selects it or agrees to a pairing code;
+  /// each Server keeps its own sign-in. Throws [HostLinkError] when invalid.
+  Future<void> useServer(String server) => ref.read(_relayServerActionsProvider).useServer(server);
 
   /// Switches to [server] (normalized; throws [HostLinkError] when invalid)
   /// and signs in there with email + password.
+  Future<void> loginWithPassword({required String server, required String email, required String password}) =>
+      ref.read(_relayServerActionsProvider).loginWithPassword(server: server, email: email, password: password);
+}
+
+// Commands need their own Ref: the backend watches the server state, so the
+// server notifier cannot read/invalidate its downstream providers. This provider
+// does not watch the selection and remains alive when a login sheet closes.
+final _relayServerActionsProvider = Provider<_RelayServerActions>(_RelayServerActions.new);
+
+class _RelayServerActions {
+  _RelayServerActions(this.ref);
+
+  final Ref ref;
+  int _operation = 0;
+
+  bool _owns(int operation, String? selection) =>
+      ref.mounted && operation == _operation && ref.read(relayServerProvider) == selection;
+
+  Future<void> useDefault() async {
+    final operation = ++_operation;
+    await ref.read(relayServerProvider.notifier)._set(null);
+    if (_owns(operation, null)) ref.invalidate(relayAccountProvider);
+  }
+
+  Future<void> useServer(String server) async {
+    final origin = DshRemoteRelayBackend.normalizeServer(server);
+    final selection = origin == defaultRelayServer ? null : origin;
+    final operation = ++_operation;
+    await ref.read(relayServerProvider.notifier)._set(selection);
+    if (_owns(operation, selection)) ref.invalidate(relayAccountProvider);
+  }
+
   Future<void> loginWithPassword({required String server, required String email, required String password}) async {
     ref.read(readListCredentialEpochProvider.notifier).advance();
     final origin = DshRemoteRelayBackend.normalizeServer(server);
-    await _set(origin == defaultRelayServer ? null : origin);
-    await ref.read(relayBackendProvider).loginWithPassword(email.trim(), password);
-    ref.invalidate(relayAccountProvider);
+    final selection = origin == defaultRelayServer ? null : origin;
+    final operation = ++_operation;
+    await ref.read(relayServerProvider.notifier)._set(selection);
+    // Persistence may yield to another server action, including A -> B -> A.
+    // Never resolve a retired request against the newly selected backend.
+    if (!_owns(operation, selection)) {
+      throw HostLinkError(HostLinkErrorKind.other, appL10n.remoteSignInCancelled);
+    }
+    final backend = ref.read(relayBackendProvider);
+    await backend.loginWithPassword(email.trim(), password);
+    // The captured account may have completed successfully after selection
+    // changed. Keep that result, but do not rebuild/cancel its successor login.
+    if (_owns(operation, selection) && identical(backend, ref.read(relayBackendProvider))) {
+      ref.invalidate(relayAccountProvider);
+    }
   }
 }
 
@@ -426,7 +512,9 @@ final relayBackendProvider = Provider<RelayBackend>((ref) {
     secrets: ref.watch(secretStoreProvider),
     serverUrl: ref.watch(relayServerProvider),
     clientVersion: AppInfo.version.split('+').first,
-    peerConnector: flutterPeerConnector,
+    // flutter_webrtc has no HarmonyOS implementation: straight to the relay,
+    // not two handshakes that fail on the way there.
+    peerConnector: ref.watch(webRtcAvailableProvider) ? flutterPeerConnector : null,
     loadCompactHistory: () async {
       await history.ready;
       return ref.read(remoteCompactHistoryProvider);
@@ -451,6 +539,8 @@ typedef UrlOpener = Future<bool> Function(Uri url);
 
 final urlOpenerProvider = Provider<UrlOpener>(
   (ref) => (url) async {
+    // HarmonyOS's url_launcher answers the in-app mode with a developer's toast.
+    if (Platform.operatingSystem == 'ohos') return launchUrl(url, mode: LaunchMode.externalApplication);
     try {
       return await launchUrl(url, mode: LaunchMode.inAppBrowserView);
     } catch (_) {

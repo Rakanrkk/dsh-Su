@@ -1,0 +1,14 @@
+ts	phase	decision	why	evidence	result
+2026-12-02T10:46:18Z	start	started upstream sync on cursor/upstream-sync-5742	operator asked to merge upstream and push root use	branch cursor/upstream-sync-5742	open
+2026-12-02T10:46:18Z	frame	plain merge conflicts across 2397 paths	upstream main does not contain fc5d441a, so the merge-base falls back to ca3c4202	/tmp/merge-tree-names.txt	209 conflicts once fc5d441a is the base
+2026-12-02T10:46:18Z	merge	pinned fc5d441a then merged dsh-Su main	fc5d441a is the snapshot this fork last synced	5d9d6fac2	101 root-only paths added cleanly
+2026-12-02T10:46:18Z	harness	kept upstream png goldens and generated l10n	pixels and generated strings follow upstream until part files are resolved	git add png and l10n gen	text conflicts remain
+2026-12-02T10:47:20Z	resolve	sent five disjoint resolvers on grok-4.7-xhigh-fast	claude-opus-5-5-xhigh-fast was rejected for weekly usage	agents bc-e75da6ce bc-02f4b787 bc-de0abdcf bc-60362ffa bc-1b1daa43	open
+2026-12-02T10:53:18Z	resolve	staged identity docs and removed pr-gate.yml	worktree files had no conflict markers and ci needs lists flutter-app-root	bc-60362ffa	18 paths staged, pr-gate deleted
+2026-12-02T10:58:03Z	resolve	staged build and test resolutions and listed the workspace symlink patch in series	select_dsh_patches requires every diff to be in series; pubspec stays 1.2.0-dev.2 so the guide banner matches	bc-1b1daa43 runtime/patches/series	android patch set ends with the symlink diff
+2026-12-02T10:58:34Z	resolve	aligned guide labels and the Harmony version line with pubspec 1.2.0-dev.2	guide_sync reads l10n parts and the version line, and the bundled skill is generated from the guide	python3 app/tool/guide_sync.py --check	see check exit
+2026-12-02T10:58:39Z	resolve	rebuilt the bundled guide skill after the label and version fixes	guide_sync --check was stale only because the skill copy lagged the guide	python3 app/tool/guide_sync.py	check after write
+2026-12-02T10:59:33Z	resolve	staged Flutter resolutions and regenerated l10n	part files already had the root keys and generated l10n did not	python3 app/tool/l10n_merge.py	81 parts, guide check passed, 31 kotlin conflicts remain
+2026-12-02T10:59:40Z	resolve	dart analyze reported no issues on the resolved Flutter files	the generated l10n now contains the root keys those files call	dart analyze of 19 files	No issues found
+2026-12-02T11:00:04Z	resolve	staged the runtime conflict resolutions	root launch, libsu, and the dsh_su application id are present and the files have no conflict markers	bc-e75da6ce	11 files staged, phone conflicts still open
+2026-12-02T11:10:04Z	resolve	kept upstream proot keep migration and a directory-only AGENTS.md failure	the phone merge left 11 unit failures; the keep path had stopped materializing proot links after retirement	gradle :app:testX64DebugUnitTest	BUILD SUCCESSFUL

@@ -49,7 +49,9 @@ final scheduleHistoryProvider = FutureProvider.autoDispose.family<ScheduleHistor
 // ── 后台任务 ──────────────────────────────────────────────────────────────────
 
 /// A session's background jobs (`job/list`): the whole set on every change,
-/// running ones first.
+/// running ones first. The chat header and side panel watch it, so like the
+/// header's schedules it waits for the Host to be ready (a new mux generation
+/// reopens the watch) instead of opening a connection of its own.
 final jobsProvider = StreamProvider.autoDispose.family<List<JobInfo>, String>((ref, sessionId) {
   final client = _client(ref);
   if (client == null) return const Stream.empty();

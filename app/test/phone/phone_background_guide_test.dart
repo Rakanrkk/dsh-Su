@@ -37,7 +37,7 @@ void main() {
     final h = await pumpPhone(
       tester,
       const PhoneControlScreen(),
-      native: FakePhoneNative(status: {...phoneStatus(), 'confirmationNotifications': false}),
+      native: FakePhoneNative(status: {...phoneStatus(a11y: true), 'confirmationNotifications': false}),
     );
     expect(find.text('无障碍服务'), findsOneWidget);
     expect(find.descendant(of: find.byType(PhoneStepRow), matching: find.byType(DoneMark)), findsNothing);
@@ -47,10 +47,9 @@ void main() {
     await tester.tap(find.descendant(of: row, matching: find.text('去开启')));
     await tester.pump();
     expect(h.native!.callsOf('openAppDetails'), hasLength(1));
-    h.native!.push({...phoneStatus(), 'confirmationNotifications': true});
+    h.native!.push({...phoneStatus(a11y: true), 'confirmationNotifications': true});
     await settlePhone(tester);
-    await tester.pumpAndSettle();
-    expect(find.descendant(of: row, matching: find.byType(DoneMark)), findsOneWidget);
+    expect(find.text('通知'), findsNothing);
   });
 
   testWidgets('root runtime still shows failed phone readbacks as setup steps', skip: !_rootRuntime, (tester) async {

@@ -5,10 +5,11 @@ import '../../l10n/l10n.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
 import '../common/brief_notice.dart';
+import '../phone/trace/phone_trace_page.dart';
 import 'settings_widgets.dart';
 
-/// Direct launch, on by default; a change applies only after a deliberate
-/// engine stop/start.
+/// Direct launch (off by default) and tawcroot launch (on by default), at most one on; a
+/// change applies only after a deliberate engine stop/start.
 class DirectEngineSettings extends ConsumerStatefulWidget {
   const DirectEngineSettings({super.key});
 
@@ -35,7 +36,27 @@ class _DirectEngineSettingsState extends ConsumerState<DirectEngineSettings> {
     // user turns it on again (a new try).
     final fallback = status.directEngineFallbackReason;
     final directFailed = fallback == 'directFailed';
-    final runtimeNeedsCompatible = fallback != null && fallback != 'safeRecovery' && !directFailed;
+    // A tawcroot start's fallback is the tawcroot switch's to explain.
+    final runtimeNeedsCompatible =
+        !status.tawcEngineEnabled &&
+        fallback != null &&
+        fallback != 'safeRecovery' &&
+        !directFailed &&
+        !fallback.startsWith('tawcroot');
+    final tawcFailed = fallback == 'tawcrootFailed';
+    final tawcEnabled =
+        runtime.loaded && stopped && !_saving && (status.tawcEngineAvailable || status.tawcEngineEnabled);
+    final tawcHint = !status.tawcEngineAvailable
+        ? l10n.phoneTawcUnavailable
+        : tawcFailed && !status.tawcEngineEnabled
+        ? l10n.phoneTawcFailedHint
+        : status.tawcEngineEnabled && fallback != null && fallback != 'safeRecovery'
+        ? l10n.phoneDirectCompatibleHint
+        : !stopped
+        ? l10n.phoneDirectStopFirst
+        : status.inSafeMode
+        ? l10n.phoneDirectSafeHint
+        : l10n.phoneTawcHint;
     final hint = !status.directEngineAvailable
         ? l10n.phoneDirectNeedsRuntime
         : directFailed && !status.directEngineEnabled
@@ -51,6 +72,10 @@ class _DirectEngineSettingsState extends ConsumerState<DirectEngineSettings> {
     return SettingsSection(
       title: l10n.phoneDeveloperOptions,
       children: [
+        SettingsTile(
+          title: '${l10n.phoneControlTitle} · ${l10n.activityTraceTitle}',
+          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const PhoneTracePage())),
+        ),
         // Only after a direct launch failed: a fallback already runs compatibly
         // and the switch's hint says so.
         if (status.directEngineEnabled && status.launchSelectedMode == 'direct' && status.launchFailureReason != null)
@@ -65,8 +90,25 @@ class _DirectEngineSettingsState extends ConsumerState<DirectEngineSettings> {
           value: status.directEngineEnabled,
           onChanged: enabled ? _change : null,
         ),
+        SettingsSwitchTile(
+          title: l10n.phoneTawcEngine,
+          subtitle: tawcHint,
+          value: status.tawcEngineEnabled,
+          onChanged: tawcEnabled ? _changeTawc : null,
+        ),
       ],
     );
+  }
+
+  Future<void> _changeTawc(bool value) async {
+    setState(() => _saving = true);
+    try {
+      await ref.read(runtimeBridgeProvider).setTawcEngine(value);
+    } catch (_) {
+      if (mounted) showBriefNotice(context, context.l10n.phoneDirectChangeFailed);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   Future<void> _change(bool value) async {

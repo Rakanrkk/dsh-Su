@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../l10n/l10n.dart';
+import '../phone/operator/phone_operator_credentials.dart';
 import 'read_list_cache.dart';
 import 'read_list_identity.dart';
 import 'read_list_epoch.dart';
@@ -81,7 +83,7 @@ class CustomProvider {
   final String baseUrl;
   final List<ProviderModelSpec> models;
 
-  /// Extra request headers; kept as they are, not edited here.
+  /// Extra request headers read back from the engine.
   final Map<String, String> headers;
 
   /// Credential reference the key lives under; null for a keyless route.
@@ -106,7 +108,7 @@ class CustomProvider {
 
 /// What a route assumes for a model entry that leaves a field empty: the
 /// route's `defaultContextWindow` / `defaultMaxTokens` / `defaultInput`, else
-/// the adapter's own (256K, 32K, text only).
+/// the adapter's own (1M, 128K, text only).
 class ModelDefaults {
   const ModelDefaults({
     this.contextWindow = piAiDefaultContextWindow,
@@ -205,6 +207,7 @@ class ProviderDraft {
     required this.baseUrl,
     this.apiKey = '',
     this.models = const [],
+    this.headers,
   });
 
   /// Empty: the Base URL's host is used.
@@ -218,6 +221,9 @@ class ProviderDraft {
   final String apiKey;
   final List<ProviderModelSpec> models;
 
+  /// Null keeps the stored map; an empty map explicitly clears it.
+  final Map<String, String>? headers;
+
   String get effectiveName {
     final trimmed = name.trim();
     if (trimmed.isNotEmpty) return trimmed;
@@ -227,13 +233,48 @@ class ProviderDraft {
 
 // ── Validation ───────────────────────────────────────────────────────────────
 
-/// Trims, drops trailing slashes and, for Anthropic, a trailing `/v1`: the
-/// Anthropic protocol appends `/v1/messages` itself, so `…/v1` would ask for
-/// `/v1/v1/messages`. OpenAI-style endpoints keep their path (most need
-/// `/v1`).
+/// The engine supplies request attribution; the form does not edit it.
+bool isReservedProviderHeader(String name) => name.toLowerCase() == 'user-agent';
+
+/// HTTP field names and values accepted by the engine's Fetch client.
+/// Empty rows are ignored; empty values are valid. Names are case-insensitive.
+String? providerHeadersError(Iterable<MapEntry<String, String>> rows) {
+  final names = <String>{};
+  for (final row in rows) {
+    final name = row.key.trim();
+    if (name.isEmpty && row.value.isEmpty) continue;
+    if (!RegExp(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$").hasMatch(name)) {
+      return appL10n.engineProviderHeaderInvalidName;
+    }
+    if (isReservedProviderHeader(name)) return appL10n.engineProviderHeaderReserved;
+    if (!names.add(name.toLowerCase())) return appL10n.engineProviderHeaderDuplicate;
+    if (row.value.codeUnits.any((unit) => unit != 9 && (unit < 32 || unit == 127 || unit > 255))) {
+      return appL10n.engineProviderHeaderInvalidValue;
+    }
+  }
+  return null;
+}
+
+/// After [baseUrlError] succeeds, trims and removes one matching protocol endpoint.
+/// Trailing slashes are dropped first.
+/// Otherwise Anthropic drops a trailing `/v1`, as its SDK appends `/v1/messages`.
+/// Other base paths are kept; OpenAI-style endpoints are not given a `/v1`.
 String normalizeBaseUrl(String raw, ProviderApi api) {
-  var url = raw.trim().replaceFirst(RegExp(r'/+$'), '');
-  if (api == ProviderApi.anthropicMessages) url = url.replaceFirst(RegExp(r'/v1$'), '');
+  final url = raw.trim().replaceFirst(RegExp(r'/+$'), '');
+  final uri = Uri.parse(url);
+  final pattern = switch (api) {
+    ProviderApi.openaiCompletions => r'/chat/completions$',
+    ProviderApi.openaiResponses => r'/responses$',
+    ProviderApi.anthropicMessages => r'/(?:v1/)?messages$',
+  };
+  final endpoint = RegExp(pattern, caseSensitive: false).firstMatch(uri.path)?.group(0);
+  // Match the path, never the authority; retain the original escaped prefix.
+  if (endpoint != null && url.toLowerCase().endsWith(endpoint.toLowerCase())) {
+    return url.substring(0, url.length - endpoint.length);
+  }
+  if (api == ProviderApi.anthropicMessages && uri.path.endsWith('/v1') && url.endsWith('/v1')) {
+    return url.substring(0, url.length - 3);
+  }
   return url;
 }
 
@@ -336,12 +377,12 @@ String? tokenCountError(String raw) {
   return parseTokenCount(raw) == null ? appL10n.stateProviderTokenCountInvalid : null;
 }
 
-/// `262144` → `256K`, `1000000` → `1M`.
+/// `262144` → `256K`, `128000` → `128K`, `1000000` → `1M`.
 String formatTokens(int value) {
   if (value >= 1000000 && value % 1000000 == 0) return '${value ~/ 1000000}M';
   if (value >= 1048576 && value % 1048576 == 0) return '${value ~/ 1048576}M';
-  if (value >= 1024 && value % 1024 == 0) return '${value ~/ 1024}K';
   if (value >= 1000 && value % 1000 == 0) return '${value ~/ 1000}K';
+  if (value >= 1024 && value % 1024 == 0) return '${value ~/ 1024}K';
   return '$value';
 }
 
@@ -353,8 +394,8 @@ class ProviderFailure implements Exception {
 
   final String message;
 
-  /// The profile was written but the key was not: the form switches to
-  /// editing this provider so "保存" retries just the key.
+  /// The profile was written. The form can retry the unfinished credential
+  /// write without creating another route.
   final String? savedId;
 
   @override
@@ -370,7 +411,13 @@ String describeProviderError(Object error) {
     final code = error.code;
     if (code == 'settings/conflict') return appL10n.stateProviderConflict;
     if (code == 'credential/rejected') return appL10n.stateCredentialFromEnvironment;
-    if (code.startsWith('gateway/') && code != 'gateway/internal') return appL10n.stateProviderUnsupported;
+    if (code == 'gateway/method-not-found' || code == 'gateway/not-found') {
+      return appL10n.stateProviderUnsupported;
+    }
+    if (error.isGatewayError) {
+      final reason = engineErrorReason(error);
+      if (reason != null) return reason;
+    }
     final status = RegExp(r'answered (\d{3})').firstMatch(message)?.group(1);
     if (status != null) {
       return switch (int.parse(status)) {
@@ -494,7 +541,9 @@ final providerListViewProvider = Provider.autoDispose<ReadListView<CachedProvide
 /// while the local engine is active are also kept on the phone for
 /// self-heal; keys for a remote host stay on that host only.
 class ProviderActions {
-  ProviderActions(this._ref);
+  ProviderActions(this._ref, {this._bindingStore = const PhoneOperatorCredentialStore()});
+
+  final PhoneOperatorCredentialStore _bindingStore;
 
   final Ref _ref;
 
@@ -511,10 +560,16 @@ class ProviderActions {
     required String baseUrl,
     String apiKey = '',
     String? existingId,
+    Map<String, String>? headers,
   }) async {
     final backend = _backend;
-    Future<List<DiscoveredModel>> ask(String url) =>
-        backend.discover(provider: existingId, baseUrl: url, api: api, apiKey: apiKey.isEmpty ? null : apiKey);
+    Future<List<DiscoveredModel>> ask(String url) => backend.discover(
+      provider: existingId,
+      baseUrl: url,
+      api: api,
+      apiKey: apiKey.isEmpty ? null : apiKey,
+      headers: headers,
+    );
     try {
       return (models: await ask(baseUrl), baseUrl: baseUrl);
     } on DshRemoteException catch (error) {
@@ -559,6 +614,7 @@ class ProviderActions {
           baseUrl: draft.baseUrl,
           apiKeyEnv: draft.apiKey.isEmpty ? null : keyRef,
           models: draft.models,
+          headers: draft.headers ?? const {},
         ),
       );
     } else {
@@ -572,28 +628,46 @@ class ProviderActions {
         // A keyless route gets its reference once a key is typed.
         apiKeyEnv: existing.apiKeyEnv == null && draft.apiKey.isNotEmpty ? keyRef : null,
         models: draft.models,
+        headers: draft.headers,
         expectedRevision: before?.revision,
       );
     }
-    if (draft.apiKey.isNotEmpty) {
-      try {
-        await backend.storeKey(keyRef, draft.apiKey);
-      } catch (error) {
-        throw ProviderFailure(appL10n.stateProviderKeySaveFailed(describeProviderError(error)), savedId: id);
-      }
-      if (backend.isLocal) {
+    try {
+      if (draft.apiKey.isNotEmpty) {
         try {
-          await _ref.read(settingsProvider.notifier).saveProviderKey(id, draft.apiKey);
-        } catch (_) {
-          // Only the self-heal copy is missing; the engine has the key.
+          await backend.storeKey(keyRef, draft.apiKey);
+        } catch (error) {
+          throw ProviderFailure(appL10n.stateProviderKeySaveFailed(describeProviderError(error)), savedId: id);
+        }
+        if (backend.isLocal) {
+          final bindsOperator = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+          try {
+            await _ref.read(settingsProvider.notifier).saveProviderKey(id, draft.apiKey);
+            if (bindsOperator) {
+              await _bindingStore.save(
+                id,
+                api: draft.api,
+                baseUrl: draft.baseUrl,
+                keyRef: keyRef,
+                key: draft.apiKey,
+                headers: draft.headers ?? before?.byId(id)?.headers ?? existing?.headers ?? const {},
+              );
+            }
+          } catch (_) {
+            if (bindsOperator) {
+              throw ProviderFailure('${appL10n.commonThisPhone} · ${appL10n.shellSaveTryAgain}', savedId: id);
+            }
+            // On other platforms this local copy is only a best-effort self-heal.
+          }
         }
       }
+    } finally {
+      _ref
+        ..invalidate(customProvidersProvider)
+        // Model edits keep the route set as it was, so the engine announces no
+        // adapter change; the picker re-reads its thinking levels now.
+        ..invalidate(modelCatalogProvider);
     }
-    _ref
-      ..invalidate(customProvidersProvider)
-      // Model edits keep the route set as it was, so the engine announces no
-      // adapter change; the picker re-reads its thinking levels now.
-      ..invalidate(modelCatalogProvider);
     return id;
   }
 
@@ -633,6 +707,9 @@ class ProviderActions {
     if (backend.isLocal) {
       try {
         await _ref.read(settingsProvider.notifier).removeProviderKey(provider.id);
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+          await _bindingStore.delete(provider.id);
+        }
       } catch (_) {}
     }
     _ref

@@ -1,18 +1,38 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../runtime/runtime_bridge.dart';
 import '../runtime/runtime_state.dart';
+import 'android_features.dart' show operatingSystemProvider;
 
 /// Multi-step engine actions built on [localRuntimeProvider].
 ///
 /// They take the [ProviderContainer] (not a WidgetRef) so they keep working after
 /// the screen that started them is popped.
 abstract final class EngineControl {
-  /// Stops the local DSH, waits until the process has actually exited, then starts it again.
+  /// Stops the local DSH, waits for exit, then requests a new start.
+  /// An incomplete stop leaves the engine stopping; no new start is requested.
   /// [mode] null keeps the current mode (a restart in safe mode stays in safe mode).
-  static Future<void> restart(
+  /// Returns false when the stop did not finish, so no start was requested.
+  /// [isCurrent] and [cancelRequested] belong to a phone toggle: the start is
+  /// owned, and a host change stops that start instead of leaving it running.
+  static Future<bool> restart(
+    ProviderContainer container, {
+    EngineMode? mode,
+    bool Function()? isCurrent,
+    Future<void>? cancelRequested,
+    Duration stopTimeout = const Duration(seconds: 20),
+  }) => _restart(
+    container,
+    mode: mode,
+    isCurrent: isCurrent,
+    cancelRequested: cancelRequested,
+    stopTimeout: stopTimeout,
+  );
+
+  static Future<bool> _restart(
     ProviderContainer container, {
     EngineMode? mode,
     bool Function()? isCurrent,
@@ -21,17 +41,38 @@ abstract final class EngineControl {
   }) async {
     final runtime = container.read(localRuntimeProvider.notifier);
     final phase = container.read(localRuntimeProvider).status.phase;
+    final cancellable = isCurrent != null || cancelRequested != null;
     if (phase == RuntimePhase.running || phase == RuntimePhase.starting || phase == RuntimePhase.stopping) {
-      await _stopAndWait(container, timeout: stopTimeout);
+      if (!await _stopAndWait(container, timeout: stopTimeout)) {
+        if (cancellable) throw TimeoutException('restart stop timed out', stopTimeout);
+        return false;
+      }
     }
     if (isCurrent != null && !isCurrent()) throw StateError('restart cancelled');
-    await _startAndWait(
-      container,
-      () => mode == null ? runtime.startOwned() : runtime.startInOwned(mode),
-      isCurrent: isCurrent,
-      cancelRequested: cancelRequested,
-      stopOwnedStart: runtime.stopOwnedStart,
-    );
+    if (cancellable) {
+      await _startAndWait(
+        container,
+        () => mode == null ? runtime.startOwned() : runtime.startInOwned(mode),
+        isCurrent: isCurrent,
+        cancelRequested: cancelRequested,
+        stopOwnedStart: runtime.stopOwnedStart,
+      );
+    } else if (mode == null) {
+      await runtime.start();
+    } else {
+      await runtime.startIn(mode);
+    }
+    return true;
+  }
+
+  /// Changes the local index mode only after stopping, then requests a start
+  /// in the existing normal/safe profile. A rejected stop or write cannot start.
+  static Future<void> setWorkspaceRecovery(ProviderContainer container, {required bool enabled}) async {
+    if (!await _stopAndWait(container)) throw PlatformException(code: 'runtime_not_stopped');
+    await container.read(runtimeBridgeProvider).setWorkspaceRecovery(enabled);
+    if (!await _restart(container)) {
+      throw PlatformException(code: 'runtime_not_stopped_after_recovery');
+    }
   }
 
   /// Starts the engine unless it is already starting or running.
@@ -49,12 +90,29 @@ abstract final class EngineControl {
   static bool shouldAutoStart(RuntimeStatus status) =>
       !(status.safeState == SafeModeState.off && !status.autoSafe && status.strikes >= 2);
 
-  /// Restarts in safe mode, first renaming the given home-level files out of the way.
+  /// What the launch-time start goes by. A run that merely didn't end cleanly
+  /// (HarmonyOS, [RuntimeFailure.causeUnknown]: the system reclaiming the app
+  /// reads the same) doesn't stop the next one until [shouldAutoStart] says so.
+  static bool startsAtLaunch(RuntimeStatus status) {
+    final unclean =
+        status.phase == RuntimePhase.error &&
+        status.error == null &&
+        status.failure?.kind == FailureKind.killed &&
+        status.failure!.causeUnknown;
+    return (status.phase == RuntimePhase.installed || unclean) && shouldAutoStart(status);
+  }
+
+  /// Stops before renaming home-level files, then starts the safe profile.
   static Future<void> enterSafeMode(ProviderContainer container, {List<String> moveAside = const []}) async {
-    if (moveAside.isNotEmpty) {
-      await container.read(runtimeBridgeProvider).moveAside(moveAside);
+    if (moveAside.isEmpty) {
+      if (!await _restart(container, mode: EngineMode.safe)) throw PlatformException(code: 'runtime_not_stopped');
+      return;
     }
-    await restart(container, mode: EngineMode.safe);
+    if (!await _stopAndWait(container)) throw PlatformException(code: 'runtime_not_stopped');
+    await container.read(runtimeBridgeProvider).moveAside(moveAside);
+    if (!await _restart(container, mode: EngineMode.safe)) {
+      throw PlatformException(code: 'runtime_not_stopped_after_recovery');
+    }
   }
 
   /// Back to the user's own profile; failing again within two minutes returns to safe mode.
@@ -68,28 +126,45 @@ abstract final class EngineControl {
         status.phase == RuntimePhase.running ||
         status.phase == RuntimePhase.starting ||
         status.phase == RuntimePhase.stopping;
-    // A normal-mode DSH must not be running on the profile being rewritten; a safe one may.
-    if (busy && !status.inSafeMode) await _stopAndWait(container);
+    // Only a currently running safe profile may keep running during this write.
+    // OH must observe the embedded Node's exit even when its safe profile runs.
+    final safeRunning =
+        status.inSafeMode &&
+        status.phase == RuntimePhase.running &&
+        container.read(operatingSystemProvider) != 'ohos';
+    if (busy && !safeRunning && !await _stopAndWait(container)) {
+      throw PlatformException(code: 'runtime_not_stopped');
+    }
     final changed = await container.read(runtimeBridgeProvider).restoreLastKnownGood();
-    await restart(container, mode: EngineMode.normal);
+    if (!await _restart(container, mode: EngineMode.normal)) {
+      throw PlatformException(code: 'runtime_not_stopped_after_recovery');
+    }
     return changed;
   }
 
-  static Future<void> _stopAndWait(
+  static Future<bool> _stopAndWait(
     ProviderContainer container, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
-    final stopped = Completer<void>();
+    bool stoppedNow() {
+      final phase = container.read(localRuntimeProvider).status.phase;
+      return !phase.isBusy && phase != RuntimePhase.running;
+    }
+
+    final stopped = Completer<bool>();
     final sub = container.listen<RuntimePhase>(localRuntimeProvider.select((s) => s.status.phase), (_, next) {
       if (!next.isBusy && next != RuntimePhase.running && !stopped.isCompleted) {
-        stopped.complete();
+        stopped.complete(true);
       }
     });
     try {
-      final stop = container.read(localRuntimeProvider).status.phase == RuntimePhase.stopping
-          ? Future<void>.value()
-          : container.read(localRuntimeProvider.notifier).stop();
-      await Future.wait<void>([stop, stopped.future], eagerError: true).timeout(timeout);
+      if (stoppedNow()) return true;
+      if (container.read(localRuntimeProvider).status.phase != RuntimePhase.stopping) {
+        await container.read(localRuntimeProvider.notifier).stop();
+      }
+      if (stoppedNow()) return true;
+      // This bounds the UI wait, not native cleanup. Native recovery rechecks ownership.
+      return await stopped.future.timeout(timeout, onTimeout: () => false);
     } finally {
       sub.close();
     }

@@ -105,6 +105,13 @@ object LastKnownGood {
 
     fun webDir(rootfs: File): File = File(rootfs, "root/.dsh/profiles/web")
 
+    /** The main profile as it is now; null before DSH has created it. Corrupt JSON still throws. */
+    fun read(rootfs: File): ProfileSnapshot? {
+        val dir = webDir(rootfs)
+        val pkg = profileSource(rootfs, "package.json") ?: return null
+        return parse(JSONObject(pkg.readText()), dir, rootfs, files = null)
+    }
+
     /**
      * The main profile as it is now, with the outcome kept explicit: [LkgDisk.Missing]
      * before DSH has created it, [LkgDisk.Corrupt] when `package.json` does not parse,
@@ -124,8 +131,14 @@ object LastKnownGood {
         } catch (e: Exception) {
             return LkgDisk.Corrupt(e.message ?: "package.json unparsable")
         }
-        return LkgDisk.Ok(parse(files, json, webDir(rootfs)))
+        return LkgDisk.Ok(parse(json, webDir(rootfs), rootfs, files))
     }
+
+    // Capture happens before a PRoot start materializes tawc names. Resolve only for reads;
+    // locks, replacements and deletions still belong to the original profile name.
+    private fun profileSource(rootfs: File, name: String): File? =
+        File(webDir(rootfs), name).takeIf { it.isFile }
+            ?: io.github.ccch1mneyyy.dsh_app.files.GuestFiles.resolve(rootfs, "/root/.dsh/profiles/web/$name", PhoneStorage.GUEST_PATH)
 
     /**
      * What a normal run booted with, fixed when it reports ready: [atLaunch], or on a first boot
@@ -148,7 +161,7 @@ object LastKnownGood {
         return true
     }
 
-    private fun parse(files: RuntimeFileAccess, json: JSONObject, dir: File): ProfileSnapshot {
+    private fun parse(json: JSONObject, dir: File, rootfs: File, files: RuntimeFileAccess?): ProfileSnapshot {
         val bundles = json.optJSONObject("dsh")?.optJSONObject("profile")?.optJSONArray("bundles").strings()
         val depsJson = json.optJSONObject("dependencies")
         val deps = LinkedHashSet<String>()
@@ -156,14 +169,27 @@ object LastKnownGood {
         val versions = LinkedHashMap<String, String>()
         for (name in deps) {
             val version = try {
-                JSONObject(files.readText(files.file(File(dir, "node_modules/$name/package.json")))).optString("version")
+                val text = if (files != null) {
+                    val pkgFile = files.file(File(dir, "node_modules/$name/package.json"))
+                    if (!pkgFile.isFile) continue
+                    files.readText(pkgFile)
+                } else {
+                    io.github.ccch1mneyyy.dsh_app.files.GuestFiles.resolve(
+                        rootfs, "/root/.dsh/profiles/web/node_modules/$name/package.json", PhoneStorage.GUEST_PATH,
+                    )?.readText() ?: continue
+                }
+                JSONObject(text).optString("version")
             } catch (_: Exception) {
                 null
             }
             if (!version.isNullOrEmpty()) versions[name] = version
         }
-        val patchFile = files.file(File(dir, PATCH_NAME))
-        val patch = if (patchFile.isFile) files.readText(patchFile) else null
+        val patch = if (files != null) {
+            val patchFile = files.file(File(dir, PATCH_NAME))
+            if (patchFile.isFile) files.readText(patchFile) else null
+        } else {
+            profileSource(rootfs, "cordis.patch.yml")?.readText()
+        }
         return ProfileSnapshot(bundles, deps, versions, patch)
     }
 
@@ -226,7 +252,7 @@ object LastKnownGood {
         if (!pkg.isFile) throw IllegalStateException(missingConfig)
         return ProfileLock.withLock(files, pkg, busyConfig, waitMs = lockWaitMs, pid = pid, alive = alive, sleep = sleep) {
             val json = JSONObject(files.readText(pkg))
-            val plan = LkgPlan.of(lkg, parse(files, json, dir))
+            val plan = LkgPlan.of(lkg, parse(json, dir, rootfs, files))
             if (plan.bundlesChanged) {
                 val dsh = json.optJSONObject("dsh") ?: JSONObject().also { json.put("dsh", it) }
                 val profile = dsh.optJSONObject("profile") ?: JSONObject().also { dsh.put("profile", it) }

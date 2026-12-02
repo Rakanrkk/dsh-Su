@@ -13,6 +13,7 @@ import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import org.json.JSONObject
 
 /**
  * Unpacks the bundled rootfs into app-private storage.
@@ -27,7 +28,8 @@ import java.security.MessageDigest
  *   runtime.reset/     the runtime being deleted
  *   runtime-keep/      what the reset keeps, mirrored under rootfs paths, until the next install
  *
- * Upgrading keeps the user's /root (DSH_HOME, workspaces) from the previous rootfs.
+ * First install creates the system; upgrades replace only app-owned engine paths.
+ * The user's Linux system, package databases and home are never rebuilt implicitly.
  */
 class RuntimeInstaller(
     private val context: Context,
@@ -44,10 +46,15 @@ class RuntimeInstaller(
     private val retiredDir = File(context.filesDir, "runtime.reset")
     private val keepDir = File(context.filesDir, "runtime-keep")
 
+    private val engineUpgrade = EngineUpgrade(baseDir, sync)
+
     fun installedVersion(): String? =
-        if (rootfs.isDirectory && versionFile.isFile) versionFile.readText().trim().ifEmpty { null } else null
+        if (!engineUpgrade.isPending() && rootfs.isDirectory && versionFile.isFile) versionFile.readText().trim().ifEmpty { null } else null
 
     fun isCurrent(): Boolean = installedVersion() == manifest.runtimeVersion
+
+    /** A current runtime skips install(), but an interrupted final cleanup can still need this. */
+    fun cleanupCommittedUpgrade() = engineUpgrade.cleanupCommitted()
 
     /**
      * Extracts the bundled rootfs; [onProgress] gets (compressedBytesRead, totalCompressedBytes).
@@ -57,68 +64,92 @@ class RuntimeInstaller(
     fun install(dropKept: Boolean = false, onProgress: (Long, Long) -> Unit) {
         val files = if (rootRuntime) openRootFileAccess(context) else null
         try {
-            // A reset killed halfway finishes first, so what it keeps is in runtime-keep for the restore.
-            val mounts = MountGuard.read(strict = rootRuntime, files = files)
-            settleReset(retiredDir, keepDir, dropKept, mounts, files)
+            val mounts = if (rootRuntime) MountGuard.read(strict = true, files = files) else null
+            settleReset(baseDir, retiredDir, keepDir, dropKept, sync, mounts, files)
             baseDir.mkdirs()
-            // staging is a fresh tree that was never a chroot target: it deletes without host-view proof.
-            staging.deleteRecursivelySafely(mounts, allowWithoutHostProof = true, files = files)
-            checkFreeSpace()
+            if (!rootRuntime) {
+                val recoveredVersion = engineUpgrade.recover()
+                staging.deleteRecursivelySafely()
+                if (recoveredVersion == manifest.runtimeVersion) return
+                if (resumeRootfsInstall(baseDir, manifest.runtimeVersion, manifest.abi, manifest.raw,
+                        keepDir, dropKept, sync)) return
+            } else {
+                staging.deleteRecursivelySafely(mounts, allowWithoutHostProof = true, files = files)
+            }
+            val hasRootfs = Files.exists(rootfs.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            // Root activation swaps the whole tree, so every layer has to be in staging.
+            val archives = if (rootRuntime) manifest.archives else manifest.archivesForInstall(hasRootfs)
+            checkFreeSpace(archives)
             staging.mkdirs()
 
-            val assetPath = "${RuntimeManifest.ASSET_DIR}/${manifest.rootfsAsset}"
-            val assetBytes = assetLength(assetPath)
-            val total = assetBytes.takeIf { it > 0 } ?: manifest.rootfsBytes
+            val assetLengths = archives.map { assetLength("${RuntimeManifest.ASSET_DIR}/${it.asset}") }
+            val totals = archives.mapIndexed { i, archive -> assetLengths[i].takeIf { it > 0 } ?: archive.bytes }
+            val total = totals.sum()
+            onLog("[dsh-app] install assets: ${archives.joinToString { it.asset }} ($total compressed bytes)")
+            var completed = 0L
             var lastReported = 0L
-            val progress: (Long) -> Unit = { read ->
-                if (read - lastReported >= 512 * 1024 || read == total) {
-                    lastReported = read
-                    onProgress(read, total)
+            fun report(read: Long) {
+                val aggregate = completed + read
+                if (aggregate - lastReported >= 512 * 1024 || aggregate == total) {
+                    lastReported = aggregate
+                    onProgress(aggregate, total)
                 }
             }
-            timed("verify") {
-                // Parallel readers revisit compressed bytes; hash the asset once, in order.
-                val digest = MessageDigest.getInstance("SHA-256")
-                DigestInputStream(context.assets.open(assetPath, AssetManager.ACCESS_STREAMING), digest).use { input ->
-                    val buffer = ByteArray(1 shl 16)
-                    while (input.read(buffer) >= 0) {}
-                }
-                val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                val expected = manifest.rootfsSha256
-                if (expected != null && !expected.equals(actual, ignoreCase = true)) {
-                    staging.deleteRecursivelySafely(mounts, allowWithoutHostProof = true, files = files)
-                    throw IllegalStateException(AppStrings.get(context, R.string.service_package_checksum_failed))
-                }
-            }
-            timed("extract") {
-                val extractor = TarExtractor(
-                    staging,
-                    applyOwner = { file, uid, gid ->
-                        // Root installs must land with the archive's numeric ownership; a failed
-                        // chown aborts the install so a bad candidate is never activated. Plain
-                        // installs have no [files] handle and keep the legacy no-op behavior.
-                        if (files != null && !files.chown(file, uid, gid)) {
-                            throw IllegalStateException("could not set numeric ownership on ${file.path}")
-                        }
-                    },
-                    onProgress = progress,
-                )
-                if (manifest.rootfsAsset.endsWith(".xz") && assetBytes > 0) {
-                    val decoded = ParallelXZInputStream.open(
-                        { AssetSeekableInputStream(context.assets.openFd(assetPath)) }, progress,
-                    )
-                    extractor.extractDecoded(decoded)
-                } else {
-                    context.assets.open(assetPath, AssetManager.ACCESS_STREAMING).use { raw ->
-                        extractor.extract(raw, manifest.rootfsAsset)
+            val extractor = TarExtractor(
+                staging,
+                applyOwner = { file, uid, gid ->
+                    if (files != null && !files.chown(file, uid, gid)) {
+                        throw IllegalStateException("could not set numeric ownership on ${file.path}")
+                    }
+                },
+                onProgress = ::report,
+                deferOwners = files != null,
+            )
+            for ((index, archive) in archives.withIndex()) {
+                val assetPath = "${RuntimeManifest.ASSET_DIR}/${archive.asset}"
+                timed("verify") {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    DigestInputStream(context.assets.open(assetPath, AssetManager.ACCESS_STREAMING), digest).use { input ->
+                        val buffer = ByteArray(1 shl 16)
+                        while (input.read(buffer) >= 0) {}
+                    }
+                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                    val expected = archive.sha256
+                    if (expected != null && !expected.equals(actual, ignoreCase = true)) {
+                        staging.deleteRecursivelySafely(mounts, allowWithoutHostProof = rootRuntime, files = files)
+                        throw IllegalStateException(AppStrings.get(context, R.string.service_package_checksum_failed))
                     }
                 }
+                timed("extract") {
+                    if (archive.asset.endsWith(".xz") && assetLengths[index] > 0) {
+                        val decoded = ParallelXZInputStream.open(
+                            { AssetSeekableInputStream(context.assets.openFd(assetPath)) }, ::report,
+                        )
+                        extractor.extractDecoded(decoded)
+                    } else {
+                        context.assets.open(assetPath, AssetManager.ACCESS_STREAMING).use { raw ->
+                            extractor.extract(raw, archive.asset)
+                        }
+                    }
+                }
+                completed += totals[index]
             }
             onProgress(total, total)
+            val groupNames = appendAndroidGroupNames(staging,
+                runCatching { File("/proc/self/task/${android.os.Process.myTid()}/status").readText() }.getOrNull())
+            onLog("[dsh-app] install group names: " +
+                (groupNames.skipped?.let { "skipped ($it)" } ?: "added ${groupNames.added}"))
+            if (files != null) extractor.applyDeferredOwners()
 
             timed("activate") {
-                activateRootfs(baseDir, manifest.runtimeVersion, keepDir, dropKept,
-                    sync = { timed("sync") { sync() } }, mounts = mounts, rootRuntime = rootRuntime, files = files)
+                val syncStaged = { timed("sync") { sync() } }
+                if (rootRuntime) {
+                    activateRootfs(baseDir, manifest.runtimeVersion, keepDir, dropKept,
+                        sync = syncStaged, mounts = mounts, rootRuntime = true, files = files)
+                } else {
+                    activateRuntimeUpdate(baseDir, manifest.runtimeVersion, manifest.abi, manifest.raw,
+                        keepDir, dropKept, sync = syncStaged, onLog = onLog)
+                }
             }
         } finally {
             files?.close()
@@ -134,8 +165,8 @@ class RuntimeInstaller(
         }
     }
 
-    private fun checkFreeSpace() {
-        val need = (manifest.uncompressedBytes.takeIf { it > 0 } ?: 600L * 1024 * 1024) * 115 / 100
+    private fun checkFreeSpace(archives: List<RuntimeArchive>) {
+        val need = requiredRuntimeInstallSpace(archives)
         val free = context.filesDir.usableSpace
         if (free < need) {
             val mb = { b: Long -> b / (1024 * 1024) }
@@ -145,9 +176,17 @@ class RuntimeInstaller(
 
     /** Deletes the runtime; [keep] (paths under the rootfs) waits in runtime-keep for the next install. */
     fun reset(keep: List<String>) {
+        if (!rootRuntime && keep.isNotEmpty() && TawcrootLinks.pending(rootfs)) {
+            val result = TawcrootLinks(rootfs, ::syncFilesystems, within = keep).run()
+            if (result is TawcrootLinks.Result.NotEnoughSpace) {
+                throw IllegalStateException("keep: needs ${result.need shr 20} MB free to keep files from the tawcroot launch, ${result.free shr 20} MB free")
+            }
+            check(!(result as TawcrootLinks.Result.Done).unseen) { "keep: some files from the tawcroot launch could not be read; nothing was reset" }
+        }
         val files = if (rootRuntime) openRootFileAccess(context) else null
         try {
-            retireRuntime(baseDir, retiredDir, keepDir, keep, MountGuard.read(strict = rootRuntime, files = files), files)
+            val mounts = if (rootRuntime) MountGuard.read(strict = true, files = files) else null
+            retireRuntime(baseDir, retiredDir, keepDir, keep, mounts, files, sync)
         } finally {
             files?.close()
         }
@@ -157,6 +196,66 @@ class RuntimeInstaller(
         context.assets.openFd(path).use { it.length }
     } catch (_: Exception) {
         -1L // compressed asset; fall back to the manifest
+    }
+}
+
+internal fun requiredRuntimeInstallSpace(archives: List<RuntimeArchive>): Long {
+    val bytes = archives.sumOf { it.uncompressedBytes }
+    return (bytes.takeIf { it > 0 } ?: 600L * 1024 * 1024) * 115 / 100
+}
+
+/**
+ * Called after reset and engine-transaction recovery, before reserving another archive's space.
+ * Only complete extracted trees are published as rootfs. If first activation stopped before
+ * creating its marker, finish that tree without extracting a second copy. Existing markers
+ * still take the normal route, including same-version repairs after a launch error.
+ */
+internal fun resumeRootfsInstall(
+    base: File, version: String, abi: String, raw: JSONObject,
+    keep: File? = null, dropKept: Boolean = false, sync: () -> Unit,
+): Boolean {
+    val rootfs = File(base, "rootfs")
+    if (File(base, "rootfs.version").present() || !rootfs.isDirectory) return false
+    try {
+        // Reuse the installed-system checks, including the old/carry rejection. Here the
+        // payload was already published, so its identity must match this APK exactly.
+        checkEngineCompatibility(base, raw, version, abi, payloadTree = rootfs)
+    } catch (_: RuntimeUpgradeBlocked) {
+        return false
+    }
+    finishRootfsInstall(base, version, keep, dropKept, sync)
+    return true
+}
+
+/** The production activation route, also exercised without an Android Context in JVM tests. */
+internal fun activateRuntimeUpdate(
+    base: File,
+    version: String,
+    abi: String,
+    raw: JSONObject,
+    keep: File? = null,
+    dropKept: Boolean = false,
+    sync: () -> Unit,
+    onLog: (String) -> Unit = {},
+) {
+    val rootfs = File(base, "rootfs")
+    if (Files.exists(rootfs.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        val spec = checkEngineCompatibility(base, raw, version, abi)
+        // Finish an interrupted first install before the engine journal can mark it ready.
+        if (keep != null && !File(base, "rootfs.version").present()) restoreKept(keep, rootfs, dropKept)
+        onLog("[dsh-app] upgrading engine; preserving installed Linux system and user tools")
+        EngineUpgrade(base, sync).activate(version, spec)
+        File(base, "staging").deleteRecursivelySafely()
+    } else {
+        if (File(base, "home.carry").exists() || File(base, "rootfs.old").exists()) {
+            throw RuntimeUpgradeBlocked("legacy_interrupted")
+        }
+        // Only first install (or an explicit user-confirmed reset) may activate
+        // an entire rootfs. Never use this as an incompatible-upgrade fallback.
+        if (raw.optInt("schema", 1) == 2) {
+            checkLayeredFirstInstall(File(base, "staging"), raw, version, abi)
+        }
+        activateRootfs(base, version, keep, dropKept, sync = sync)
     }
 }
 
@@ -382,15 +481,26 @@ internal fun activateRootfs(
         home.deleteRecursivelySafely(mounts, allowWithoutHostProof = true, files = files)
         if (!carry.renameTo(home, files)) throw IllegalStateException("could not restore the user's home")
     }
+    finishRootfsInstall(base, version, keep, dropKept, sync, syncDirectory, mounts, files)
+    retired.deleteRecursivelySafely(mounts, files = files)
+}
+
+private fun finishRootfsInstall(
+    base: File,
+    version: String,
+    keep: File?,
+    dropKept: Boolean,
+    sync: () -> Unit,
+    syncDirectory: (File) -> Unit = ::syncDirectory,
+    mounts: MountGuard? = null,
+    files: RuntimeFileAccess? = null,
+) {
+    val rootfs = File(base, "rootfs")
     listOf("root", "root/workspace", "tmp", "dev", "proc", "sys").forEach { File(rootfs, it).mkdirs(files) }
     File(rootfs, "tmp").asRuntimeFile(files).setWritable(true, false)
-    // Before the version: until everything kept is back, the runtime reads as not installed.
     if (keep != null) restoreKept(keep, rootfs, dropKept, mounts, files)
-    // Everything the marker vouches for is on disk before it says ready. A marker torn by a
-    // power cut doesn't match the version, so the next start just installs again.
     sync()
-    versionFile.writeText(version)
-    retired.deleteRecursivelySafely(mounts, files = files)
+    publishRuntimeVersion(base, version, syncDirectory)
 }
 
 /** One line of /proc/<pid>/mountinfo: the mount point (field 5) plus its peer-group markers. */
@@ -629,11 +739,13 @@ internal fun retireRuntime(
     paths: List<String>,
     mounts: MountGuard? = null,
     files: RuntimeFileAccess? = null,
+    sync: () -> Unit = ::syncFilesystems,
 ) {
-    settleReset(retired, keep, mounts = mounts, files = files)
+    settleReset(base, retired, keep, sync = sync, mounts = mounts, files = files)
     if (!base.present(files)) {
         // Nothing to take from; the choice still applies to what an earlier reset kept.
         pruneKept(keep, paths, mounts, files)
+        prunePhoneSkills(base, paths)
         return
     }
     mounts?.assertDeletable(base)
@@ -643,7 +755,7 @@ internal fun retireRuntime(
         list.delete()
         throw IllegalStateException("could not retire the runtime")
     }
-    settleReset(retired, keep, mounts = mounts, files = files)
+    settleReset(base, retired, keep, sync = sync, mounts = mounts, files = files)
 }
 
 /**
@@ -654,29 +766,73 @@ internal fun retireRuntime(
  * with whatever could not move.
  */
 internal fun settleReset(
+    base: File,
     retired: File,
     keep: File,
     dropFailed: Boolean = false,
+    sync: () -> Unit = ::syncFilesystems,
     mounts: MountGuard? = null,
     files: RuntimeFileAccess? = null,
 ) {
     if (!retired.present(files)) return
     mounts?.assertDeletable(retired)
+    moveKept(base, retired, keep, dropFailed, sync, mounts, files)
+}
+
+/** Mount-guard callers that only have the retired tree. L2S uses [retired]'s parent as the runtime dir. */
+internal fun settleReset(
+    retired: File,
+    keep: File,
+    dropFailed: Boolean = false,
+    mounts: MountGuard? = null,
+    files: RuntimeFileAccess? = null,
+) = settleReset(retired.parentFile ?: retired, retired, keep, dropFailed, mounts = mounts, files = files)
+
+private fun moveKept(
+    base: File,
+    retired: File,
+    keep: File,
+    dropFailed: Boolean,
+    sync: () -> Unit,
+    mounts: MountGuard?,
+    files: RuntimeFileAccess?,
+) {
     val list = File(retired, KEEP_LIST)
     val listed = readKeepList(list)
-    val rootfs = File(retired, "rootfs")
+    // activateRootfs keeps the authoritative home here until its move back succeeds.
+    // A reset during that interrupted upgrade must not keep the fresh rootfs skeleton.
+    val carry = File(retired, "home.carry")
+    val home = if (carry.exists()) carry else File(retired, "rootfs/root")
     for (rel in listed.orEmpty()) {
-        val from = File(rootfs, rel)
+        val from = File(home, rel.removePrefix("root/"))
         val to = File(keep, rel)
         if (!from.present(files) || to.present(files)) continue
+        if (files == null) {
+            // PRoot names still address the original rootfs even after retirement or home.carry.
+            try {
+                L2sMigration(File(base, "rootfs"), sync, within = from, relocatedStore = File(home, ".l2s")).run()
+            } catch (_: Exception) {
+                if (!dropFailed) throw KeepFailed(rel)
+            }
+        }
         to.parentFile?.mkdirs(files)
         if (!from.renameTo(to, files) && !dropFailed) throw KeepFailed(rel)
     }
-    // An unreadable list keeps whatever is already kept.
-    if (listed != null) pruneKept(keep, listed, mounts, files)
+    if (listed != null) {
+        pruneKept(keep, listed, mounts, files)
+        if (files == null) prunePhoneSkills(base, listed)
+    }
     // The list goes first: a delete cut short leaves nothing that a later settle would keep.
     list.delete()
     retired.deleteRecursivelySafely(mounts, files = files)
+}
+
+/** The private authority lives beside runtime; consume the same reset journal before deleting it. */
+private fun prunePhoneSkills(base: File, paths: List<String>) {
+    if (ResetKeep.UI_AND_SKILLS.paths.all { it in paths }) return
+    val records = File(base.parentFile, "phone-skills")
+    records.deleteRecursivelySafely()
+    check(!records.present()) { "Could not remove private phone skills." }
 }
 
 /** The kept paths, or null when the list is missing; anything that could leave the rootfs is dropped. */

@@ -6,9 +6,11 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:dsh_app/ui/common/app_sheet.dart';
 import 'package:dsh_app/ui/chat/widgets/question_card.dart';
+import 'package:dsh_app/ui/chat/widgets/schedule_question_body.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
@@ -53,7 +55,7 @@ class _Sessions extends SessionsController {
   Future<List<SessionSummary>> build() async => [_session('s1', '修复登录按钮重复提交'), _session('s2', '每天的构建检查')];
 
   @override
-  Future<String> create() async {
+  Future<String> create({bool autoApprove = true}) async {
     creates++;
     return 'new-1';
   }
@@ -110,13 +112,13 @@ void main() {
   });
   tearDown(() => client.close());
 
-  List<Override> overrides() => [
+  List<Override> overrides({String deviceZone = 'Asia/Shanghai'}) => [
     activeConnectionProvider.overrideWithValue(AsyncData(fakeHost(client))),
     activeHostProvider.overrideWith(_ActiveHost.new),
     sessionsProvider.overrideWith(() => sessions),
     settingsProvider.overrideWith(_Settings.new),
     localRuntimeProvider.overrideWith(StaticRuntime.new),
-    deviceTimeZoneProvider.overrideWith((ref) async => 'Asia/Shanghai'),
+    deviceTimeZoneProvider.overrideWith((ref) async => deviceZone),
     hostWorkspacesProvider.overrideWith(
       (ref) async => const [
         Workspace(workspaceId: 'w1', path: '/root/workspace', title: 'workspace', sessionIds: []),
@@ -126,9 +128,20 @@ void main() {
     modelCatalogProvider.overrideWith((ref) async => testCatalog),
   ];
 
-  Future<void> pump(WidgetTester tester, Widget page, {Brightness brightness = Brightness.light}) async {
+  Future<void> pump(
+    WidgetTester tester,
+    Widget page, {
+    Brightness brightness = Brightness.light,
+    String deviceZone = 'Asia/Shanghai',
+  }) async {
     usePhoneView(tester);
-    await tester.pumpWidget(testApp(page, brightness: brightness, overrides: overrides()));
+    await tester.pumpWidget(
+      testApp(
+        page,
+        brightness: brightness,
+        overrides: overrides(deviceZone: deviceZone),
+      ),
+    );
     await pumpFrames(tester, 6);
   }
 
@@ -141,6 +154,62 @@ void main() {
   test('schedule authorization uses real mux replay and scoped human responses', runScheduleAuthorizationChecks);
 
   group('authorization', () {
+    testWidgets('complete Host task is readable and can be explicitly authorized from the editor', (tester) async {
+      final result = Completer<Object?>();
+      final payload = jsonDecode(File('test/chat/fixtures/schedule_authorization_request.json').readAsStringSync());
+      carrier.handlers[r'$events/result'] = (_) => null;
+      carrier.handlers['schedule/update'] = (_) {
+        carrier.link!.push({
+          'type': 'waterfall',
+          'event': 'user-questions/request',
+          'eventId': 'complete-question',
+          'agentId': 's1',
+          'request': payload,
+        });
+        return result.future;
+      };
+      await pump(tester, ScheduleEditorPage(task: _task(_daily), now: _now));
+      await tester.enterText(find.widgetWithText(TextField, '日报提醒'), '新名字');
+      await tester.tap(find.text('保存'));
+      await pumpFrames(tester);
+      expect(find.text('合成每日检查'), findsOneWidget);
+      expect(find.textContaining('1. 检查合成项目，保留完整结果与换行。\n2.'), findsOneWidget);
+      final submit = find.widgetWithText(FilledButton, '提交');
+      await tester.ensureVisible(submit);
+      await pumpFrames(tester);
+      expect(submit.hitTestable(), findsOneWidget);
+      expect(find.text('授权 / Authorize').hitTestable(), findsOneWidget);
+      expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+      final scroll = find.descendant(of: find.byType(ScheduleQuestionBody), matching: find.byType(Scrollable));
+      await tester.scrollUntilVisible(find.text('null'), 220, scrollable: scroll, maxScrolls: 40);
+      expect(find.text('null').hitTestable(), findsOneWidget);
+      expect(carrier.argsOf(r'$events/result'), isEmpty);
+      await tester.tap(find.text('授权 / Authorize'));
+      await tester.pump();
+      expect(carrier.argsOf(r'$events/result'), isEmpty);
+      await tester.tap(submit);
+      await pumpFrames(tester);
+      expect(carrier.argsOf(r'$events/result').single, {
+        'clientId': 'client-1',
+        'eventId': 'complete-question',
+        'outcome': {
+          'kind': 'result',
+          'value': {
+            'answers': [
+              {
+                'id': 'dsh-go-schedule-authorization-synthetic',
+                'selected': ['授权 / Authorize'],
+              },
+            ],
+          },
+        },
+      });
+      expect(find.byType(QuestionCard), findsNothing);
+      result.complete({'id': 'sch-1', 'updated': false, 'code': 'schedule_conflict'});
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
     Future<Completer<Object?>> pendingEdit(WidgetTester tester) async {
       final result = Completer<Object?>();
       carrier.handlers[r'$events/result'] = (_) => null;
@@ -387,6 +456,34 @@ void main() {
       expect(request['title'], '新名字');
       expect(request.containsKey('prompt'), isFalse);
     });
+
+    for (final editPrompt in [false, true]) {
+      testWidgets('editing only ${editPrompt ? 'prompt' : 'name'} keeps a stored later overlap', (tester) async {
+        final at = DateTime.utc(2026, 10, 25, 1, 30);
+        final now = DateTime.utc(2026, 10, 25, 0, 45);
+        final entry = _entry('sch-overlap', 'at', {'scheduledAt': at.toIso8601String()});
+        carrier.handlers['schedule/update'] = (_) => {
+          'id': 'sch-overlap',
+          'updated': false,
+          'code': 'schedule_conflict',
+        };
+        await pump(
+          tester,
+          ScheduleEditorPage(task: _task(entry), now: now),
+          deviceZone: 'Europe/Berlin',
+        );
+        final preview = tester.widget<SchedulePreview>(find.byType(SchedulePreview));
+        expect(preview.draft.nextRuns(now, anchor: preview.anchor), [at]);
+        expect(find.text('选一个以后的时间'), findsNothing);
+        await tester.enterText(find.byType(TextField).at(editPrompt ? 1 : 0), '修改后的内容');
+        await tester.tap(find.text('保存'));
+        await tester.pumpAndSettle();
+        final request = carrier.argsOf('schedule/update').single['request']! as Map;
+        expect(request['expected'], containsPair('scheduledAt', at.toIso8601String()));
+        expect(request[editPrompt ? 'prompt' : 'title'], '修改后的内容');
+        expect(request.containsKey('change'), isFalse);
+      });
+    }
 
     testWidgets('a refused update shows a short reason and stays', (tester) async {
       carrier.handlers['schedule/update'] = (_) => {'id': 'sch-1', 'updated': false, 'code': 'schedule_conflict'};
