@@ -19,7 +19,7 @@ internal class PrivilegedTreeAccess(private val context: Context) {
     }
     fun ready(): Boolean = transactions.ready()
     fun closeOwned(scope: Any): Boolean = transactions.closeOwned(scope)
-    fun <T> read(scope: Any, display: Display, pkg: String, unavailable: String, body: (UiAutomation) -> T): T = try {
+    fun <T> read(scope: Any, display: Display, pkg: String?, unavailable: String, body: (UiAutomation) -> T): T = try {
         transactions.read(scope, { TreeConnection(context, pkg) }) { connection ->
             val automation = try { tracePhase("dsh.bg.treeConnect") { connection.open(display) } }
                 catch (_: Throwable) { throw Failure(unavailable) }
@@ -32,7 +32,7 @@ internal class PrivilegedTreeAccess(private val context: Context) {
         try { return body() } finally { Trace.endSection() }
     }
 
-    private class TreeConnection(private val context: Context, private val target: String) {
+    private class TreeConnection(private val context: Context, private val target: String?) {
         private val clientType = Class.forName("android.accessibilityservice.IAccessibilityServiceClient")
         private val managerType = Class.forName("android.view.accessibility.IAccessibilityManager")
         private val manager = Class.forName("android.view.accessibility.IAccessibilityManager\$Stub")
@@ -71,7 +71,7 @@ internal class PrivilegedTreeAccess(private val context: Context) {
 
         private fun register(value: Any) {
             val info = AccessibilityServiceInfo().apply {
-                packageNames = arrayOf(target)
+                if (target != null) packageNames = arrayOf(target)
                 eventTypes = AccessibilityEvent.TYPES_ALL_MASK
                 feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
                 flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or

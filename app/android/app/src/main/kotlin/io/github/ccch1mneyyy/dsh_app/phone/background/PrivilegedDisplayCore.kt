@@ -22,6 +22,7 @@ import io.github.ccch1mneyyy.dsh_app.phone.a11y.ImageGeometry
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.ImageObservation
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.VisualFrame
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
@@ -230,9 +231,15 @@ class PrivilegedDisplayCore internal constructor(
                 response.putBoolean(Proto.OK, true)
                 return response
             }
-            if (op == Proto.OP_MAIN_INPUT || op == Proto.OP_MAIN_LAUNCH) {
+            if (op == Proto.OP_MAIN_INPUT || op == Proto.OP_MAIN_LAUNCH ||
+                op == Proto.OP_MAIN_OBSERVE || op == Proto.OP_MAIN_TEXT) {
                 lock.withLock {
-                    if (op == Proto.OP_MAIN_INPUT) mainInput(request, response) else mainLaunch(request, response)
+                    when (op) {
+                        Proto.OP_MAIN_INPUT -> mainInput(request, response)
+                        Proto.OP_MAIN_LAUNCH -> mainLaunch(request, response)
+                        Proto.OP_MAIN_OBSERVE -> mainObserve(request, response)
+                        else -> mainSetText(request, response)
+                    }
                 }
                 if (!response.containsKey(Proto.ERROR)) response.putBoolean(Proto.OK, true)
                 return response
@@ -1472,7 +1479,7 @@ class PrivilegedDisplayCore internal constructor(
         }
     }
 
-    private fun <T> withTreeConnection(targetDisplay: Display, pkg: String, unavailable: String, read: (UiAutomation) -> T): T =
+    private fun <T> withTreeConnection(targetDisplay: Display, pkg: String?, unavailable: String, read: (UiAutomation) -> T): T =
         try { trees.read(this, targetDisplay, pkg, unavailable, read) }
         catch (e: PrivilegedTreeAccess.Failure) {
             if (e.code == "treeCleanupPending") {
@@ -2100,6 +2107,107 @@ class PrivilegedDisplayCore internal constructor(
      * IPackageManager up to Android 10, IPermissionManager from 11 (Android 15 added a device id
      * before the user). Fixed permission, fixed package.
      */
+    /** Display 0, the screen the person is looking at. No virtual display is created. */
+    private fun mainObserve(request: Bundle, response: Bundle) {
+        if (Build.VERSION.SDK_INT < 34) throw Fault("textConnectionUnavailable")
+        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        val display = privileged.getSystemService(DisplayManager::class.java)
+            .getDisplay(Display.DEFAULT_DISPLAY) ?: throw Fault("displayMissing")
+        val shown = mainShown() ?: throw Fault("treeUnavailable")
+        response.putInt(Proto.DISPLAY_ID, Display.DEFAULT_DISPLAY)
+        response.putString(Proto.FG_PKG, shown.packageName)
+        response.putString(Proto.PKG, shown.packageName)
+        shown.uid?.let { response.putInt(Proto.TARGET_UID, it) }
+        appLabel(shown.packageName)?.let { response.putString(Proto.APP_LABEL, it) }
+        val metrics = android.util.DisplayMetrics().also { display.getRealMetrics(it) }
+        response.putInt(Proto.SCREEN_W, metrics.widthPixels)
+        response.putInt(Proto.SCREEN_H, metrics.heightPixels)
+        response.putBoolean(Proto.PORTRAIT, metrics.heightPixels >= metrics.widthPixels)
+        val tree = withTreeConnection(display, null, "treeUnavailable") { automation ->
+            readTree(automation, Display.DEFAULT_DISPLAY, shown.packageName)
+        }
+        response.putBoolean(Proto.SECURE, false)
+        response.putBoolean(Proto.TREE_COMPLETE, tree.complete)
+        if (request.getBoolean(Proto.DETAIL)) response.putAll(detailedElements(tree.elements, tree.complete))
+        else emitElements(tree.elements, response)
+        if (request.getBoolean("image") && tree.complete && !tree.hasSecrets) {
+            screencapJpeg()?.let { shot ->
+                response.putByteArray("imageBytes", shot.bytes)
+                response.putString("imageMime", "image/jpeg")
+                response.putInt(Proto.IMAGE_W, shot.width)
+                response.putInt(Proto.IMAGE_H, shot.height)
+            } ?: response.putBoolean(Proto.IMAGE_OMITTED, true)
+        }
+    }
+
+    private fun mainSetText(request: Bundle, response: Bundle) {
+        if (Build.VERSION.SDK_INT < 34) throw Fault("textConnectionUnavailable")
+        if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+        val text = request.getString(Proto.TEXT) ?: throw Fault("invalidArguments")
+        if (text.isEmpty() || text.length > 500) throw Fault("invalidArguments")
+        val x = request.getInt(Proto.X, -1)
+        val y = request.getInt(Proto.Y, -1)
+        if (x < 0 || y < 0) throw Fault("invalidArguments")
+        val display = privileged.getSystemService(DisplayManager::class.java)
+            .getDisplay(Display.DEFAULT_DISPLAY) ?: throw Fault("displayMissing")
+        withTreeConnection(display, null, "treeUnavailable") { automation ->
+            @Suppress("UNCHECKED_CAST")
+            val all = invoke(automation, "getWindowsOnAllDisplays") as? SparseArray<List<AccessibilityWindowInfo>>
+                ?: throw Fault("treeUnavailable")
+            val roots = all.get(Display.DEFAULT_DISPLAY).orEmpty()
+                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .map { it.root }
+            val node = roots.firstNotNullOfOrNull { findEditable(it, x, y) } ?: throw Fault("targetUnavailable")
+            if (node.isPassword) throw Fault("secret")
+            val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            })
+            if (!accepted) throw Fault("inputRejected")
+        }
+        response.putInt(Proto.DISPLAY_ID, Display.DEFAULT_DISPLAY)
+    }
+
+    private fun findEditable(node: AccessibilityNodeInfo?, x: Int, y: Int): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val bounds = Rect().also { node.getBoundsInScreen(it) }
+        val here = node.isEditable && bounds.contains(x, y)
+        if (here) return node
+        for (i in 0 until node.childCount) {
+            findEditable(node.getChild(i), x, y)?.let { return it }
+        }
+        return null
+    }
+
+    private fun mainShown(): Shown? {
+        val row = rootTaskInfos(Display.DEFAULT_DISPLAY).firstOrNull() ?: return null
+        val activity = rootTaskInfoType.getField("topActivity").get(row) as? ComponentName ?: return null
+        val uid = runCatching { privileged.packageManager.getApplicationInfo(activity.packageName, 0).uid }.getOrNull()
+        return Shown(activity.packageName, uid)
+    }
+
+    private class ScreenShot(val bytes: ByteArray, val width: Int, val height: Int)
+
+    private fun screencapJpeg(): ScreenShot? = runCatching {
+        val process = ProcessBuilder("screencap", "-p").start()
+        val png = process.inputStream.readBytes()
+        if (process.waitFor() != 0 || png.isEmpty()) return null
+        val bitmap = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return null
+        val longSide = maxOf(bitmap.width, bitmap.height).coerceAtLeast(1)
+        val scale = 720f / longSide
+        val scaled = if (scale < 1f) Bitmap.createScaledBitmap(
+            bitmap, (bitmap.width * scale).toInt().coerceAtLeast(1), (bitmap.height * scale).toInt().coerceAtLeast(1), true,
+        ) else bitmap
+        val width = scaled.width
+        val height = scaled.height
+        val out = ByteArrayOutputStream()
+        val wrote = scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
+        if (scaled !== bitmap) scaled.recycle()
+        bitmap.recycle()
+        if (!wrote) return null
+        val bytes = out.toByteArray()
+        if (bytes.size > 900_000) null else ScreenShot(bytes, width, height)
+    }.getOrNull()
+
     /** Explicit display-0 input. It does not create, own, or read a virtual display. */
     private fun mainInput(request: Bundle, response: Bundle) {
         if (Build.VERSION.SDK_INT < BackgroundPolicy.MIN_SDK) throw Fault("unsupportedAndroid")

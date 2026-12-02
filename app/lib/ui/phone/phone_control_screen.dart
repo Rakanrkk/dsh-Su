@@ -758,14 +758,14 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
     if (blocker == PhoneBlocker.remoteHost) return context.l10n.phoneControlLocalOnly;
     if (runtime.runtimeMissing) return context.l10n.localEnvPhoneNeedsRuntime;
     if (runtime.phase != RuntimePhase.running) return context.l10n.phoneControlAfterEngineStarts;
-    if (!s.a11y.enabled) return context.l10n.phoneControlNeedsAccessibility;
+    if (!s.a11y.enabled && !s.rootRuntime) return context.l10n.phoneControlNeedsAccessibility;
     return context.l10n.phoneControlReady;
   }
 
   List<Widget> _setup(PhoneStatus status) {
     final a11y = status.a11y;
     final confirmationReady = status.notifications && status.confirmationNotifications != false;
-    final showA11yStep = !_rootRuntimeBuild || !a11y.ok;
+    final showA11yStep = !_rootRuntimeBuild && !a11y.ok;
     final showNotificationsStep = !_rootRuntimeBuild || !confirmationReady;
     final showRestricted =
         showA11yStep && !a11y.enabled && (status.device.mayNeedRestrictedSettings || _a11yAttemptFailed);
@@ -839,7 +839,7 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
               ),
           ],
         ),
-      if (a11y.ok && confirmationReady)
+      if ((a11y.ok || _rootRuntimeBuild) && confirmationReady)
         ListPageCard(
           title: context.l10n.phoneControlTry,
           children: [
