@@ -60,7 +60,7 @@ void main() {
         status: {...phoneStatus(enabled: true, a11y: false), 'rootRuntime': true, 'confirmationNotifications': false},
       ),
     );
-    expect(find.text('无障碍服务'), findsOneWidget);
+    expect(find.text('无障碍服务'), findsNothing);
     expect(find.widgetWithText(PhoneStepRow, '请允许手机操控通知的弹出提醒'), findsOneWidget);
     expect(find.descendant(of: find.byType(PhoneStepRow), matching: find.byType(DoneMark)), findsNothing);
     expect(find.textContaining('允许手机操控通知'), findsOneWidget);

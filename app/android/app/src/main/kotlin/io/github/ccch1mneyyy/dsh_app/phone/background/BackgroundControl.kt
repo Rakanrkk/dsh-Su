@@ -1302,6 +1302,20 @@ class BackgroundControl private constructor(context: Context) {
         }
     }
 
+    /**
+     * Main-screen driver for a root build. Starts the root channel when the caller still
+     * allows it, then reads and drives display 0 through that process.
+     */
+    fun rootMainDriver(mayStart: () -> Boolean): io.github.ccch1mneyyy.dsh_app.phone.PhoneDriver {
+        if (BuildConfig.ROOT_RUNTIME) root.start(mayStart)
+        return rootMain
+    }
+
+    private val rootMain = RootMainDriver { request ->
+        val ch = root.connect()?.takeIf { it.alive() } ?: return@RootMainDriver null
+        runCatching { ch.execute(request) }.getOrNull()
+    }
+
     /** Launches an explicit display-0 target through the same connected Root process. */
     fun mainLaunch(packageName: String): Boolean {
         val ch = root.connect()?.takeIf { it.alive() } ?: return false

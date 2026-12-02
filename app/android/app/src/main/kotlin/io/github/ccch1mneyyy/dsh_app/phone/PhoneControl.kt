@@ -1222,6 +1222,9 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         driverForTask(screen, tasks, owner)?.let { legacyObservations.bind(it, owner) }
 
     private fun driverForTask(screen: PhoneScreen, task: PhoneTasks, owner: PhoneTasks.Owner): PhoneDriver? {
+        if (screen == PhoneScreen.MAIN && BuildConfig.ROOT_RUNTIME) {
+            return background.rootMainDriver { task.isCurrent(owner) }
+        }
         if (screen == PhoneScreen.MAIN && PhoneRegistry.mainDriver == null && A11yKeeper.check(app)) {
             val until = SystemClock.elapsedRealtime() + KEEPER_WAIT_MS
             while (PhoneRegistry.mainDriver == null && SystemClock.elapsedRealtime() < until) Thread.sleep(100)

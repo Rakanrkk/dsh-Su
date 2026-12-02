@@ -160,6 +160,12 @@ object Proto {
     const val OP_GRANT_SELF = "grantSelf"
     const val OP_MAIN_INPUT = "mainInput"
     const val OP_MAIN_LAUNCH = "mainLaunch"
+    const val OP_MAIN_OBSERVE = "mainObserve"
+    const val OP_MAIN_TEXT = "mainText"
+    const val SCREEN_W = "screenW"
+    const val SCREEN_H = "screenH"
+    const val IMAGE_W = "imageW"
+    const val IMAGE_H = "imageH"
 
     /** 自动恢复无障碍: grants [APP_PACKAGE] WRITE_SECURE_SETTINGS in [USER]; nothing else is grantable. */
     const val OP_GRANT_SECURE_SETTINGS = "grantSecureSettings"
