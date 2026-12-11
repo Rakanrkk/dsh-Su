@@ -1,0 +1,21 @@
+diff --git a/notes/INDEX.md b/notes/INDEX.md
+index c8faec48..6c570f7e 100644
+--- a/notes/INDEX.md
++++ b/notes/INDEX.md
+@@ -15,3 +15,16 @@
+ - 当前尚未修改运行时，尚未进行 root 真机验证。
+ - [原生模拟器状态](native-emulator-status.md)：5580/5582 未运行，5584 KernelSU 3.4.2 root 可用，5586 在线装 SukiSU 管理器但 su 形态差异待核。
+ - [探针验收修正](emulator-lab.md)：原两次 cleanup=clean 结论不实；探针与 common 读取失败/缺失 cgroup.kill/清理失败现已硬失败，负向用例见 tooling/lab/test-probe-capabilities.sh。
++
++## Root 权限 UI 状态消费回归（2026-11-04）
++
++`AccessStepPage` 原先复用 Root 过滤后的 walk 项作为总结项，导致系统权限全 off 时仍显示已完成；`AccessSummaryPage` 过滤 null 又让全空读回漏计。异步竞态发生在 `AccessSetupController.choose()` 首个 await 前发布 features：Root 空 walk 随即触发 onDone，可能早于偏好写入、`setEnabled` 与状态读回。旧测试使用立即返回的 fake channel，只断言最终状态，没有延迟这些边界。
++
++现在 walk 与 summary 使用独立清单；选择 busy gate 等待偏好、Root 启用和读回完成，finally 释放，失败时可继续到带实际未满足项的总结页。Root-only Unknown 投影只影响 Root 管理项；普通构建 null 仍省略。Completer 回归分别延迟三阶段，并覆盖全空、enum unknown、全 off、部分 on 和设置恢复行。
++
++完整命令与输出保存在：
++
++- Root：`/home/rakan/dev/avd/tasks/root-ux-polish65/root-target.log`
++- 普通权限流：`/home/rakan/dev/avd/tasks/root-ux-polish65/normal-target.log`
++- 定向分析：`/home/rakan/dev/avd/tasks/root-ux-polish65/analyze-target.log`
++- 差异检查：`/home/rakan/dev/avd/tasks/root-ux-polish65/diff-check.log`

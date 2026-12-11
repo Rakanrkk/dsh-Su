@@ -1,0 +1,2867 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 069eef79..190bff97 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -107,13 +107,18 @@ jobs:
+           dart analyze
+           dart test
+ 
+-  flutter-app:
++  flutter-app-normal:
+     if: needs.changes.outputs.app == 'true'
+     needs: changes
+     runs-on: ubuntu-latest
+     timeout-minutes: 30
++    strategy:
++      fail-fast: false
++      matrix:
++        shard-index: [0, 1, 2, 3]
+     env:
+       DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
++      TZ: Asia/Shanghai
+     steps:
+       - uses: actions/checkout@v7
+       - uses: subosito/flutter-action@v2
+@@ -125,12 +130,43 @@ jobs:
+         run: |
+           sudo apt-get update
+           sudo apt-get install -y fonts-noto-cjk-extra
+-      - name: flutter pub get / analyze / test (app)
++      - name: flutter pub get / analyze / test (app, shard)
+         working-directory: app
++        env:
++          SHARD_INDEX: ${{ matrix.shard-index }}
+         run: |
+           flutter pub get
+-          flutter analyze
+-          flutter test
++          if [ "$SHARD_INDEX" = "0" ]; then flutter analyze; fi
++          printf "TZ=%s\n" "$TZ"
++          date +"timezone_offset=%z timezone=%Z"
++          flutter test --total-shards 4 --shard-index "$SHARD_INDEX"
++      - name: Upload shard failure evidence
++        if: failure() || cancelled()
++        uses: actions/upload-artifact@v4
++        with:
++          name: flutter-app-normal-shard-${{ matrix.shard-index }}-${{ github.run_id }}-${{ github.run_attempt }}
++          path: app/test/**/failures/
++          if-no-files-found: ignore
++
++  flutter-app-root:
++    needs: [changes, flutter-app-normal]
++    if: always() && !cancelled() && needs.changes.outputs.app == 'true'
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    env:
++      DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
++      TZ: Asia/Shanghai
++    steps:
++      - uses: actions/checkout@v7
++      - uses: subosito/flutter-action@v2
++        with:
++          flutter-version: '3.47.7'
++          channel: stable
++          cache: true
++      - name: Install CJK test fonts
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y fonts-noto-cjk-extra
+       - name: Root-mode Flutter checks
+         working-directory: app
+         run: |
+@@ -158,6 +194,16 @@ jobs:
+             --tests io.github.ccch1mneyyy.dsh_app.runtime.GuestAgentsModeTest
+       - name: l10n merge check
+         run: python3 app/tool/l10n_merge.py --check
++      - name: Upload root post-check failure evidence
++        if: failure() || cancelled()
++        uses: actions/upload-artifact@v4
++        with:
++          name: flutter-app-root-${{ github.run_id }}-${{ github.run_attempt }}
++          path: |
++            app/test/**/failures/
++            app/android/app/build/reports/
++            app/android/app/build/test-results/
++          if-no-files-found: ignore
+ 
+   plugin-kit:
+     if: needs.changes.outputs.pluginkit == 'true'
+diff --git a/README.en.md b/README.en.md
+index 8f36cf20..ec569550 100644
+--- a/README.en.md
++++ b/README.en.md
+@@ -14,7 +14,7 @@
+ </p>
+ 
+ <p align="center">
+-  <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.4"><img alt="dsh-Su ARM64 prerelease" src="https://img.shields.io/badge/dsh--Su-ARM64%20Prerelease-D97706?style=flat-square&labelColor=2B3245"></a>
++  <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9"><img alt="dsh-Su v1.0.9-internal.9 prerelease" src="https://img.shields.io/badge/dsh--Su-v1.0.9--internal.9-D97706?style=flat-square&labelColor=2B3245"></a>
+   <a href="https://github.com/ccch1mneyyy/dsh-Go"><img alt="Upstream DSH Go" src="https://img.shields.io/badge/upstream-ccch1mneyyy%2Fdsh--Go-4B67B4?style=flat-square&logo=github&logoColor=white&labelColor=2B3245"></a>
+   <a href="#build-from-source"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-4B67B4?style=flat-square&logo=android&logoColor=white&labelColor=2B3245"></a>
+   <a href="LICENSE"><img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-4B67B4?style=flat-square&labelColor=2B3245"></a>
+@@ -36,12 +36,7 @@ flowchart LR
+ 
+ - **Architecture**: `RootService` acts purely as a UID 0 process bridge rather than reimplementing DSH. It uses a `libsu` `6.0.0` non-daemon `RootService` and official `runc` `1.4.3` over the embedded Ubuntu 24.04 rootfs in a mount-only private namespace (no PID namespace, running as `UID/GID 0` with inherited capabilities preserved).
+ - **Identity and Build Isolation**: Built via `tooling/build-root-apk.sh` (which fetches and verifies official `runc` 1.4.3 binaries through `tooling/fetch-runc-assets.sh`), with package name `io.github.rakanrkk.dsh_su` and launcher label `DSH SU` for side-by-side installation with upstream `DSH Go`. Update sources are isolated to `Rakanrkk/dsh-Su`.
+-- **Compatibility Targets & Verified Scope**: Public prerelease `v1.0.9-internal.4` provides an ARM64 APK only. Static signature, ABI, resource, and SHA-256 checks passed; runtime on an ARM64 device has not been verified. x86_64 acceptance used emulator builds from the same source; each framework's build flavor is listed below.
+-  - **SukiSU Ultra (x86_64)**: Verified the normal App launch, UID 0 Node listener, native UI PTY, Phone MCP (13 tools plus `apps` and `screen` calls), Android host views, DNS/HTTPS, startup permission grant, storage Off without mounts, UI Stop/Start, and recovery after force-stop; keyless HTTPS returned 401.
+-  - **KernelSU (standard, x86_64)**: KernelSU `3.3.1` (version `32680`, UAPI 5, LKM, SELinux Enforcing) passed the same APK SHA through the normal App path, UID 0 PTY, 13 Phone MCP tools, Android host views, DNS/HTTPS 200, and UI Stop/Start cleanup.
+-  - **Magisk (x86_64 debug)**: The same-source internal.4 debug build passed UID 0 Main, 13 Phone MCP tools, Android host views, DNS/HTTPS, and notification Stop cleanup.
+-  - **KernelSU Next (x86_64 release)**: The internal.4 release-flavor build passed UID 0 Main, PTY, 13 Phone MCP tools, Android host views, DNS/HTTPS, and UI Stop/Start. One `pm list packages -U` query timed out and was not retried; the host PTY package-path query succeeded.
+-  - **APatch**: Android 16 has reached Package Manager readiness. The normal App `su` to `RootService` path has not passed, so there is no verified App UID 0 run.
++- **Compatibility Targets & Verified Scope**: The current public prerelease, `v1.0.9-internal.9`, provides x86_64 and arm64-v8a APKs. The x86_64 build has passed runtime checks on Android 16 and Android 17 emulators; arm64-v8a framework acceptance is ongoing. See [docs/dsh-su.md](docs/dsh-su.md) for results by version, ABI, and root framework.
+ 
+ <br>
+ 
+@@ -62,7 +57,7 @@ flowchart LR
+ <a id="download"></a>
+ <h3 align="center">Downloads & Builds</h3>
+ 
+-<p align="center"><code>dsh-Su</code> has an ARM64 public prerelease, <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.4"><code>v1.0.9-internal.4</code></a>, available from Releases. This build has not been run on an ARM64 device. The x86_64 emulator acceptance builds are not Release assets. For a stable rootless (PRoot) client, download upstream <b>DSH Go</b>.</p>
++<p align="center">The current public prerelease of <code>dsh-Su</code> is <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9"><code>v1.0.9-internal.9</code></a>. Releases provides <code>x86_64</code> and <code>arm64-v8a</code> APKs, public metadata and SHA-256 checksum files; see <a href="docs/dsh-su.md">Architecture &amp; Status</a> for per-framework test scope. For a stable rootless (PRoot) client, download upstream <b>DSH Go</b>.</p>
+ 
+ <p align="center">
+   <a href="#build-from-source"><img alt="Build dsh-Su from Source" src="https://img.shields.io/badge/dsh--Su-Build%20from%20Source-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://github.com/ccch1mneyyy/dsh-Go/releases/latest"><img alt="Upstream DSH Go Releases" src="https://img.shields.io/badge/Upstream%20DSH%20Go-Releases-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://go.dshtui.com/download"><img alt="Download from go.dshtui.com" src="https://img.shields.io/badge/go.dshtui.com-Upstream%20Site-4B67B4?style=for-the-badge&labelColor=2B3245"></a>
+@@ -198,9 +193,9 @@ Capabilities depend on the host and connection. DSHarness Remote currently accep
+ 
+ ## Install
+ 
+-Installation requires Android 8.0 (API 26) or later. The current `v1.0.9-internal.4` prerelease provides only an **arm64** APK for 64-bit Android phones; x86_64 emulator acceptance builds are not Release assets. This repository has no 32-bit ARM build.
++Installation requires Android 8.0 (API 26) or later. The current `v1.0.9-internal.9` prerelease provides **arm64-v8a** and **x86_64** APKs, each with a SHA-256 checksum and public metadata JSON file. This repository has no 32-bit ARM build.
+ 
+-1. Download the ARM64 APK from [dsh-Su `v1.0.9-internal.4` Releases](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.4) and follow Android's prompt to allow that installation source. It is a prerelease and has not been run on an ARM64 device. Upstream rootless PRoot builds are available at [ccch1mneyyy/dsh-Go Releases](https://github.com/ccch1mneyyy/dsh-Go/releases/latest) and the [download page](https://go.dshtui.com/download).
++1. Download the APK for your ABI from [dsh-Su `v1.0.9-internal.9` Releases](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9). When you first start the on-device engine, allow `DSH SU` in your root manager. Upstream rootless PRoot builds are available at [ccch1mneyyy/dsh-Go Releases](https://github.com/ccch1mneyyy/dsh-Go/releases/latest) and the [download page](https://go.dshtui.com/download).
+ 2. On first launch, choose an on-device runtime or a remote host.
+ 3. Configure a model and its credentials for the selected host, then start a conversation. Some remote providers must be configured on the host itself.
+ 
+diff --git a/README.md b/README.md
+index c055ea66..6bfd8b41 100644
+--- a/README.md
++++ b/README.md
+@@ -14,7 +14,7 @@
+ </p>
+ 
+ <p align="center">
+-  <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.4"><img alt="dsh-Su ARM64 prerelease" src="https://img.shields.io/badge/dsh--Su-ARM64%20Prerelease-D97706?style=flat-square&labelColor=2B3245"></a>
++  <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9"><img alt="dsh-Su v1.0.9-internal.9 prerelease" src="https://img.shields.io/badge/dsh--Su-v1.0.9--internal.9-D97706?style=flat-square&labelColor=2B3245"></a>
+   <a href="https://github.com/ccch1mneyyy/dsh-Go"><img alt="Upstream DSH Go" src="https://img.shields.io/badge/%E4%B8%8A%E6%B8%B8-ccch1mneyyy%2Fdsh--Go-4B67B4?style=flat-square&logo=github&logoColor=white&labelColor=2B3245"></a>
+   <a href="#build-from-source"><img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-4B67B4?style=flat-square&logo=android&logoColor=white&labelColor=2B3245"></a>
+   <a href="LICENSE"><img alt="许可证 AGPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-4B67B4?style=flat-square&labelColor=2B3245"></a>
+@@ -36,12 +36,7 @@ flowchart LR
+ 
+ - **架构定位**：`RootService` 仅作为 UID 0 进程桥，不重新实现 DSH。通过 `libsu` `6.0.0` 普通非 daemon `RootService` 驱动官方 `runc` `1.4.3`，在原版 Ubuntu rootfs 上开启独立 `mount` 私有命名空间（无 PID namespace，以 `UID/GID 0` 运行并保留继承的 capabilities）。
+ - **身份与构建隔离**：构建入口为 `tooling/build-root-apk.sh`（自动通过 `tooling/fetch-runc-assets.sh` 拉取并校验官方 `runc` 1.4.3 双架构二进制），应用包名为 `io.github.rakanrkk.dsh_su`、桌面名称为 `DSH SU`，可与原版 `DSH Go` 并存安装；更新源隔离至 `Rakanrkk/dsh-Su`。
+-- **兼容目标与当前验证范围**：公开预发布版本 `v1.0.9-internal.4` 仅提供 ARM64 APK；静态签名、ABI、资源与 SHA-256 校验已通过，尚无 ARM64 设备运行验证。x86_64 验收使用同一源码的模拟器构建，各框架的构建风味见下表。
+-  - **SukiSU Ultra（x86_64）**：已通过真实 App 主界面启动、UID 0 Node 监听、原 UI PTY 与 Phone MCP（13 项工具及 `apps` / `screen` 调用）、Android 宿主视图与 DNS/HTTPS、录音权限启动自授予、存储关闭时无挂载，以及 UI Stop/Start、force-stop 后重启；HTTPS 未配置密钥时返回 401。
+-  - **KernelSU（标准版，x86_64）**：KernelSU `3.3.1`（版本 `32680`、UAPI 5、LKM、SELinux Enforcing）通过同一 APK SHA 的真实 App 主链、UID 0 PTY、13 项 Phone MCP 工具、Android 宿主视图、DNS/HTTPS 200，以及 UI Stop/Start 清理。
+-  - **Magisk（x86_64 debug）**：internal.4 同源码调试包通过 UID 0 Main、13 项 Phone MCP、Android 宿主视图、DNS/HTTPS 及通知 Stop 回收。
+-  - **KernelSU Next（x86_64 release）**：internal.4 同构建号发布风味包通过 UID 0 Main、PTY、13 项 Phone MCP、Android 宿主视图、DNS/HTTPS 与 UI Stop/Start；一次 `pm list packages -U` 查询超时且未重试，宿主 PTY 的包路径查询成功。
+-  - **APatch**：Android 16 已启动至 Package Manager 就绪；普通 App 的 `su` 到 `RootService` 主链仍未通过，尚无 App UID 0 运行验证。
++- **兼容目标与当前验证范围**：当前公开预发布 `v1.0.9-internal.9` 提供 x86_64 与 arm64-v8a APK。x86_64 已在 Android 16 与 Android 17 模拟器完成分项运行验证；arm64-v8a 的框架验收仍在进行。各版本、ABI 与 Root 框架的验证范围见 [docs/dsh-su.md](docs/dsh-su.md)。
+ 
+ <br>
+ 
+@@ -62,7 +57,7 @@ flowchart LR
+ <a id="download"></a>
+ <h3 align="center">下载与构建</h3>
+ 
+-<p align="center"><code>dsh-Su</code> 已发布 ARM64 公开预发布版 <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.4"><code>v1.0.9-internal.4</code></a>，可从 Releases 下载 APK；该版本尚未在 ARM64 设备上运行验证。x86_64 模拟器验收包不在 Release 资产中。如需稳定的免 Root（PRoot）客户端，请从上游下载原版 <b>DSH Go</b>。</p>
++<p align="center"><code>dsh-Su</code> 当前公开预发布版为 <a href="https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9"><code>v1.0.9-internal.9</code></a>，Releases 提供 <code>x86_64</code> 与 <code>arm64-v8a</code> APK、公开元数据及 SHA-256 校验文件；各框架实测范围见<a href="docs/dsh-su.md">架构与状态说明</a>。如需稳定的免 Root（PRoot）客户端，请从上游下载原版 <b>DSH Go</b>。</p>
+ 
+ <p align="center">
+   <a href="#build-from-source"><img alt="从源码构建 dsh-Su" src="https://img.shields.io/badge/dsh--Su-%E4%BB%8E%E6%BA%90%E7%A0%81%E6%9E%84%E5%BB%BA-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://github.com/ccch1mneyyy/dsh-Go/releases/latest"><img alt="上游 DSH Go Releases" src="https://img.shields.io/badge/%E4%B8%8A%E6%B8%B8%20DSH%20Go-Releases-4B67B4?style=for-the-badge&logo=github&logoColor=white&labelColor=2B3245"></a>&emsp;<a href="https://go.dshtui.com/download"><img alt="从官网下载页下载" src="https://img.shields.io/badge/go.dshtui.com-%E4%B8%8A%E6%B8%B8%E5%AE%98%E7%BD%91-4B67B4?style=for-the-badge&labelColor=2B3245"></a>
+@@ -198,9 +193,9 @@ DSH Go 提供聊天界面、本机运行环境和远程连接，是基于 [DeepS
+ 
+ ## 安装
+ 
+-安装要求为 Android 8.0（API 26）及以上。当前 `v1.0.9-internal.4` 预发布仅提供适用于 64 位 Android 手机的 **arm64** APK；x86_64 模拟器验收包不属于 Release 资产。仓库没有 32 位 ARM 构建。
++安装要求为 Android 8.0（API 26）及以上。当前 `v1.0.9-internal.9` 预发布提供 **arm64-v8a** 与 **x86_64** APK，各附 SHA-256 校验文件与公开元数据 JSON。仓库没有 32 位 ARM 构建。
+ 
+-1. 从 [dsh-Su `v1.0.9-internal.4` Releases](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.4) 下载 ARM64 APK 并按系统提示允许该安装来源；它是预发布版本，尚无 ARM64 设备运行验证。上游原版免 Root 安装包见 [ccch1mneyyy/dsh-Go Releases](https://github.com/ccch1mneyyy/dsh-Go/releases/latest) 与[官网下载页](https://go.dshtui.com/download)。
++1. 从 [dsh-Su `v1.0.9-internal.9` Releases](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9) 下载对应架构的 APK；首次启动本机引擎时，在 Root 管理器允许 `DSH SU`。上游原版免 Root 安装包见 [ccch1mneyyy/dsh-Go Releases](https://github.com/ccch1mneyyy/dsh-Go/releases/latest) 与[官网下载页](https://go.dshtui.com/download)。
+ 2. 首次启动时，选择在本机安装运行环境，或连接远程主机。
+ 3. 为所选主机配置模型和所需凭据，再开始对话；部分远程渠道需要在主机侧配置。
+ 
+diff --git a/app/android/app/build.gradle.kts b/app/android/app/build.gradle.kts
+index b35e01bd..d2ef7d64 100644
+--- a/app/android/app/build.gradle.kts
++++ b/app/android/app/build.gradle.kts
+@@ -77,6 +77,9 @@ android {
+             assets.srcDir(File(runtimeOut, "x86_64/assets"))
+             jniLibs.srcDir(File(runtimeOut, "x86_64/jniLibs"))
+         }
++        if (rootRuntime) {
++            maybeCreate("x64Release").manifest.srcFile("src/rootX64Release/AndroidManifest.xml")
++        }
+     }
+ 
+     packaging {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/ChatNotifier.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/ChatNotifier.kt
+index 7d849928..1abf68fb 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/ChatNotifier.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/ChatNotifier.kt
+@@ -17,6 +17,7 @@ import android.os.Bundle
+ import android.os.Handler
+ import android.os.Looper
+ import android.provider.Settings
++import io.github.ccch1mneyyy.dsh_app.BuildConfig
+ import io.github.ccch1mneyyy.dsh_app.MainActivity
+ import io.github.ccch1mneyyy.dsh_app.R
+ import io.github.ccch1mneyyy.dsh_app.theme.ThemeAccent
+@@ -63,10 +64,17 @@ class ChatNotifier(private val app: Context) {
+ 
+     private val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+     private val keyguard = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
++    internal data class ShowRequest(
++        val post: Post,
++        val postedAt: Long,
++        val ticket: NotificationPosts.Ticket<Pair<String, String>>,
++    )
+ 
+-    /** Whether notifications can show at all, per channel. Creates the channels first. */
+-    fun status(): Map<String, Any> {
+-        ensureChannels()
++    internal fun request(post: Post, postedAt: Long = System.currentTimeMillis()): ShowRequest =
++        ShowRequest(post, postedAt, posts.begin(post.group to post.key))
++
++    /** Whether notifications can show at all, per channel. No side effects. */
++    fun readStatus(): Map<String, Any> {
+         val groupBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+             nm.getNotificationChannelGroup(GROUP_ID)?.isBlocked == true
+         fun open(id: String) = !groupBlocked &&
+@@ -79,9 +87,27 @@ class ChatNotifier(private val app: Context) {
+         )
+     }
+ 
++    /** Flutter's status read. Root: always passive; normal: the original eager path. */
++    fun status(): Map<String, Any> {
++        if (!BuildConfig.ROOT_RUNTIME) ensureChannels()
++        return readStatus()
++    }
++
+     fun show(post: Post) = show(post, System.currentTimeMillis())
+ 
+     private fun show(post: Post, postedAt: Long) {
++        val request = request(post, postedAt)
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) {
++            Thread({ showBlocking(request) }, "dsh-notify-prepare").start()
++        } else {
++            posts.finish(request.ticket, true) { postNow(request) }
++        }
++    }
++
++    private fun postNow(request: ShowRequest): Boolean {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return false
++        val post = request.post
++        val postedAt = request.postedAt
+         ensureChannels()
+         val tag = tagOf(post.group)
+         val id = idOf(post.key)
+@@ -113,7 +139,7 @@ class ChatNotifier(private val app: Context) {
+         // The floating pet is out and its bubble says 做完了 / 出错了: posted, but no banner, no sound.
+         io.github.ccch1mneyyy.dsh_app.pet.ResultSilence.apply(builder, tag, post.attention)
+         // Approval buttons, in the approval card's order; not on the lock screen.
+-        if (post.canApprove) actions[tag to id] = ActionEntry(post, postedAt) else actions.remove(tag to id)
++        if (post.canApprove) actions[tag to id] = ActionEntry(request) else actions.remove(tag to id)
+         if (post.canApprove && !locked) {
+             for ((label, decision) in listOf(AppStrings.get(app, R.string.notify_decline) to "rejected", AppStrings.get(app, R.string.notify_allow_once) to "allowed-once")) {
+                 val action = Notification.Action.Builder(null, label, actionIntent(post, decision))
+@@ -123,26 +149,33 @@ class ChatNotifier(private val app: Context) {
+         }
+         nm.notify(tag, id, builder.build())
+         synchronized(deferred) {
+-            if (locked) deferred[tag to id] = post to postedAt else deferred.remove(tag to id)
++            if (locked) deferred[tag to id] = request else deferred.remove(tag to id)
+         }
+         if (locked) watchUnlock()
+         summaries[tag] = (if (locked) AppStrings.APP_NAME else post.title) to channel
+         // The new child may not be listed yet: count it explicitly.
+         updateSummary(tag, children(tag, exclude = id) + 1)
++        return true
++    }
++
++    /** Called off the platform thread, with identity registered before the worker is queued. */
++    internal fun showBlocking(request: ShowRequest): ShowOutcome {
++        return posts.awaitAndPost(request.ticket,
++            prepare = { current -> NotifyPostGate.ensure(app, current) && NotifyPostGate.ready(app) },
++            post = { postNow(request) },
++        )
+     }
+ 
+-    fun cancel(group: String, key: String) {
++    fun cancel(group: String, key: String) = posts.cancel(group to key) {
+         val tag = tagOf(group)
+         val id = idOf(key)
+-        // Answered from its own buttons: the result replaces it (finishAction).
+-        if (actions[tag to id]?.decision != null) return
+         actions.remove(tag to id)
+         nm.cancel(tag, id)
+         synchronized(deferred) { deferred.remove(tag to id) }
+         updateSummary(tag, children(tag, exclude = id))
+     }
+ 
+-    fun cancelGroup(group: String) {
++    fun cancelGroup(group: String) = posts.cancelWhere({ it.first == group }) {
+         val tag = tagOf(group)
+         for (n in nm.activeNotifications) if (n.tag == tag) nm.cancel(tag, n.id)
+         actions.keys.removeAll { it.first == tag }
+@@ -151,13 +184,20 @@ class ChatNotifier(private val app: Context) {
+         synchronized(deferred) { deferred.keys.removeAll { it.first == tag } }
+     }
+ 
+-    /** Unlocked: give the notifications posted while locked their real content (no sound). */
++    /** USER_PRESENT never starts SU: only still-active notifications with POST may be revealed. */
+     private fun reveal() {
+-        val pending = synchronized(deferred) { deferred.values.toList().also { deferred.clear() } }
+-        if (pending.isEmpty()) return
+-        val active = nm.activeNotifications.map { it.tag to it.id }.toSet()
+-        for ((post, postedAt) in pending) {
+-            if ((tagOf(post.group) to idOf(post.key)) in active) show(post, postedAt)
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return
++        posts.locked {
++            val waiting = synchronized(deferred) { deferred.values.toList() }
++            val active = nm.activeNotifications.map { it.tag to it.id }.toSet()
++            for (request in waiting) {
++                val post = request.post
++                posts.repost(request.ticket,
++                    allowed = { !BuildConfig.ROOT_RUNTIME || NotifyPostGate.ready(app) },
++                    active = { (tagOf(post.group) to idOf(post.key)) in active },
++                    post = { postNow(request) },
++                )
++            }
+         }
+     }
+ 
+@@ -175,7 +215,7 @@ class ChatNotifier(private val app: Context) {
+         }
+     }
+ 
+-    fun cancelAll() {
++    fun cancelAll() = posts.cancelAll {
+         for (n in nm.activeNotifications) if (n.tag?.startsWith(TAG_PREFIX) == true) nm.cancel(n.tag, n.id)
+         summaries.clear()
+         actions.clear()
+@@ -189,7 +229,7 @@ class ChatNotifier(private val app: Context) {
+             "attention" -> CHANNEL_ATTENTION
+             else -> null
+         }
+-        val intent = if (id != null && nm.areNotificationsEnabled()) {
++        val intent = if (id != null && nm.areNotificationsEnabled() && (!BuildConfig.ROOT_RUNTIME || NotifyPostGate.ready(app))) {
+             ensureChannels()
+             Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, id)
+         } else {
+@@ -222,6 +262,7 @@ class ChatNotifier(private val app: Context) {
+     }
+ 
+     fun ensureChannels() {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return
+         if (nm.getNotificationChannel(CHANNEL_DONE) != null && nm.getNotificationChannel(CHANNEL_ATTENTION) != null) return
+         // An app can't raise a channel's importance once created: the old IMPORTANCE_DEFAULT
+         // "一轮结束" channel goes, and the heads-up one lives under a new id.
+@@ -248,6 +289,7 @@ class ChatNotifier(private val app: Context) {
+ 
+     /** Posts, refreshes or removes the group's summary for [count] children. */
+     private fun updateSummary(tag: String, count: Int) {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return
+         val (title, channel) = summaries[tag] ?: (null to CHANNEL_DONE)
+         if (count < 2 || title == null) {
+             nm.cancel(tag, SUMMARY_ID)
+@@ -311,32 +353,34 @@ class ChatNotifier(private val app: Context) {
+      * reports back through [finishAction]. Buttons of a notification posted by an earlier process
+      * find no entry and do nothing.
+      */
+-    fun receiveAction(intent: Intent) {
+-        val group = intent.getStringExtra("group") ?: return
+-        val key = intent.getStringExtra("key") ?: return
+-        val decision = intent.getStringExtra("decision") ?: return
++    fun receiveAction(intent: Intent) = posts.locked {
++        val group = intent.getStringExtra("group") ?: return@locked
++        val key = intent.getStringExtra("key") ?: return@locked
++        val decision = intent.getStringExtra("decision") ?: return@locked
+         val identity = tagOf(group) to idOf(key)
+-        val entry = actions[identity] ?: return actionStatus(identity, null, AppStrings.get(app, R.string.notify_action_failed))
+-        if (entry.decision != null) return
++        val entry = actions[identity] ?: return@locked
++        if (!posts.current(entry.request.ticket)) return@locked
++        if (entry.decision != null) return@locked
+         if (keyguard.isKeyguardLocked) {
+             // Before Android 12 a button can't ask for the unlock: post it again without buttons until then.
+-            show(entry.post, entry.postedAt)
+-            return
++            posts.finish(entry.request.ticket, true) { postNow(entry.request) }
++            return@locked
+         }
+         entry.decision = decision
+         actionStatus(identity, entry.post, AppStrings.get(app, R.string.notify_action_processing))
+         val sent = NotifyPlugin.dispatchAction(
+             mapOf("host" to entry.post.host, "group" to group, "key" to key, "eventId" to entry.post.eventId, "decision" to decision),
+         )
+-        if (!sent) return finishAction(group, key, "failed")
++        if (!sent) return@locked finishAction(group, key, "failed")
+         Handler(Looper.getMainLooper()).postDelayed({ if (actions[identity] === entry) finishAction(group, key, "failed") }, 20_000)
+     }
+ 
+     /** Flutter's answer for a tapped button: `handled`, `gone` (no longer pending) or `failed`. */
+-    fun finishAction(group: String, key: String, result: String) {
++    fun finishAction(group: String, key: String, result: String) = posts.locked {
+         val identity = tagOf(group) to idOf(key)
+-        val entry = actions[identity]?.takeIf { it.decision != null } ?: return
++        val entry = actions[identity]?.takeIf { it.decision != null } ?: return@locked
+         actions.remove(identity)
++        if (!posts.current(entry.request.ticket)) return@locked
+         val text = when (result) {
+             "handled" -> if (entry.decision == "allowed-once") AppStrings.get(app, R.string.notify_action_allowed) else AppStrings.get(app, R.string.notify_action_declined)
+             "gone" -> AppStrings.get(app, R.string.notify_action_expired)
+@@ -347,6 +391,7 @@ class ChatNotifier(private val app: Context) {
+ 
+     /** Replaces an approval notification with a short, silent status; tapping it opens the conversation. */
+     private fun actionStatus(identity: Pair<String, Int>, post: Post?, text: String, expire: Boolean = false) {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return
+         ensureChannels()
+         val builder = Notification.Builder(app, CHANNEL_ATTENTION)
+             .setSmallIcon(R.drawable.ic_stat_dsh)
+@@ -381,11 +426,13 @@ class ChatNotifier(private val app: Context) {
+         private const val SUMMARY_ID = 0
+ 
+         /** An approval notification with buttons; [decision] is set once one was tapped. */
+-        private class ActionEntry(val post: Post, val postedAt: Long) {
++        private class ActionEntry(val request: ShowRequest) {
++            val post get() = request.post
++            val postedAt get() = request.postedAt
+             var decision: String? = null
+         }
+ 
+-        /** Approval notifications of this process, by (tag, id). Main thread only. */
++        /** Approval notifications of this process; protected by posts. */
+         private val actions = HashMap<Pair<String, Int>, ActionEntry>()
+ 
+         const val ACTION_OPEN = "io.github.ccch1mneyyy.dsh_app.OPEN_SESSION"
+@@ -404,7 +451,8 @@ class ChatNotifier(private val app: Context) {
+         private val summaries = HashMap<String, Pair<String, String>>()
+ 
+         /** Posted while locked, shown redacted: (tag, id) → the post and its time. */
+-        private val deferred = HashMap<Pair<String, Int>, Pair<Post, Long>>()
++        private val deferred = HashMap<Pair<String, Int>, ShowRequest>()
++        private val posts = NotificationPosts<Pair<String, String>>()
+ 
+         /** Process-wide USER_PRESENT receiver, registered on the first locked post. */
+         @Volatile private var unlockReceiver: BroadcastReceiver? = null
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/LiveActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/LiveActivity.kt
+index 6f52714d..0e1c9b32 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/LiveActivity.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/LiveActivity.kt
+@@ -15,6 +15,7 @@ import android.os.Handler
+ import android.os.HandlerThread
+ import android.os.SystemClock
+ import android.provider.Settings
++import io.github.ccch1mneyyy.dsh_app.BuildConfig
+ import io.github.ccch1mneyyy.dsh_app.MainActivity
+ import io.github.ccch1mneyyy.dsh_app.R
+ import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
+@@ -76,6 +77,7 @@ object LiveActivity {
+     private var portrait: Bitmap? = null
+ 
+     private val applyNow = Runnable { apply() }
++    private val postGate = LivePostGate()
+     private val repost = Runnable {
+         shown = null
+         apply()
+@@ -87,16 +89,20 @@ object LiveActivity {
+      */
+     fun update(context: Context, enabled: Boolean, packId: String?, agent: LiveContent?) {
+         val ctx = attach(context)
+-        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+-        if (prefs.getBoolean(K_ENABLED, true) != enabled) prefs.edit().putBoolean(K_ENABLED, enabled).apply()
+-        this.packId = packId?.takeIf { it.isNotEmpty() && it != "none" }
+-        this.agent = agent
++        postGate.locked {
++            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            if (prefs.getBoolean(K_ENABLED, true) != enabled) prefs.edit().putBoolean(K_ENABLED, enabled).apply()
++            this.packId = packId?.takeIf { it.isNotEmpty() && it != "none" }
++            this.agent = agent
++            selectLiveTicket(ctx)
++        }
+         refresh(ctx)
+     }
+ 
+     /** Something it shows changed: post the latest within [MIN_GAP_MS] of the last post. Any thread. */
+     fun refresh(context: Context) {
+-        attach(context)
++        val ctx = attach(context)
++        postGate.locked { selectLiveTicket(ctx) }
+         handler.removeCallbacks(applyNow)
+         val wait = (postedAt + MIN_GAP_MS - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+         handler.postDelayed(applyNow, wait)
+@@ -136,25 +142,42 @@ object LiveActivity {
+ 
+     private fun nm(ctx: Context) = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+ 
++    private fun selectLiveTicket(ctx: Context): LivePostGate.Ticket? =
++        postGate.select(agent, PhoneControl.peek()?.liveTask()?.id, enabled(ctx))
++
+     private fun apply() {
+         val ctx = app ?: return
+-        val content = if (enabled(ctx) && (canPromote(ctx) || XiaomiFocus.allowed(ctx))) {
+-            LiveContent.pick(phoneContent(ctx), agent)
+-        } else {
+-            null
++        val supported = canPromote(ctx) || XiaomiFocus.allowed(ctx)
++        val (content, ticket) = postGate.locked {
++            val content = if (enabled(ctx) && supported) LiveContent.pick(phoneContent(ctx), agent) else null
++            content to if (content == null) postGate.select(null) else selectLiveTicket(ctx)
+         }
+-        if (content == null) {
++        if (content == null || ticket == null) {
+             handler.removeCallbacks(repost)
+             if (posted) nm(ctx).cancel(ID)
+             posted = false
+             shown = null
+             return
+         }
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(ctx)) {
++            postGate.prepare(ticket,
++                execute = { action -> Thread({ action() }, "dsh-live-prepare").start() },
++                ensure = { current -> NotifyPostGate.ensure(ctx, current) },
++                deliver = { action -> handler.post { action() } },
++                ready = { apply() },
++            )
++            return
++        }
+         if (content == shown) return
+-        runCatching { post(ctx, content) }.onFailure { return }
+-        posted = true
+-        shown = content
+-        postedAt = SystemClock.elapsedRealtime()
++        val accepted = postGate.commit(ticket) {
++            if (selectLiveTicket(ctx) !== ticket) return@commit false
++            if (!runCatching { post(ctx, content) }.getOrDefault(false)) return@commit false
++            posted = true
++            shown = content
++            postedAt = SystemClock.elapsedRealtime()
++            true
++        }
++        if (!accepted) return
+         handler.removeCallbacks(repost)
+         if (!content.ending) handler.postDelayed(repost, REFRESH_MS)
+     }
+@@ -178,8 +201,9 @@ object LiveActivity {
+         )
+     }
+ 
+-    private fun post(ctx: Context, c: LiveContent) {
++    private fun post(ctx: Context, c: LiveContent): Boolean {
+         val nm = nm(ctx)
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(ctx)) return false
+         ensureChannel(ctx, nm)
+         val color = ThemeAccent.notificationColor(ctx)
+         val picture = c.packId?.let { portraitOf(ctx, it, c.mood) }
+@@ -225,6 +249,7 @@ object LiveActivity {
+         val icon = picture?.let(Icon::createWithBitmap) ?: Icon.createWithResource(ctx, R.mipmap.ic_launcher)
+         XiaomiFocus.apply(ctx, builder, c, icon)
+         nm.notify(ID, builder.build())
++        return true
+     }
+ 
+     /** The lock screen's version when it hides sensitive content: no title, no line. */
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/NotifyPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/NotifyPlugin.kt
+index 12b600d4..6116dcd4 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/NotifyPlugin.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/notify/NotifyPlugin.kt
+@@ -5,6 +5,7 @@ import io.github.ccch1mneyyy.dsh_app.R
+ import android.content.Context
+ import android.content.Intent
+ import android.os.Handler
++import io.github.ccch1mneyyy.dsh_app.BuildConfig
+ import android.os.Looper
+ import io.flutter.embedding.engine.plugins.FlutterPlugin
+ import io.flutter.embedding.engine.plugins.activity.ActivityAware
+@@ -105,23 +106,38 @@ class NotifyPlugin :
+                 if (group.isNullOrEmpty() || key.isNullOrEmpty() || sessionId.isNullOrEmpty()) {
+                     return result.error("bad_args", "group, key and sessionId are required", null)
+                 }
+-                notifier.show(
+-                    ChatNotifier.Post(
+-                        group = group,
+-                        key = key,
+-                        attention = call.argument<Boolean>("attention") == true,
+-                        title = call.argument<String>("title") ?: AppStrings.APP_NAME,
+-                        text = call.argument<String>("text") ?: "",
+-                        publicText = call.argument<String>("publicText") ?: AppStrings.get(appContext, R.string.notify_new_reminder),
+-                        sessionId = sessionId,
+-                        host = call.argument<String>("host") ?: "",
+-                        kind = call.argument<String>("kind") ?: "",
+-                        eventId = call.argument<String>("eventId"),
+-                        canApprove = call.argument<Boolean>("canApprove") == true,
+-                        fullText = call.argument<String>("fullText"),
+-                    ),
++                val post = ChatNotifier.Post(
++                    group = group,
++                    key = key,
++                    attention = call.argument<Boolean>("attention") == true,
++                    title = call.argument<String>("title") ?: AppStrings.APP_NAME,
++                    text = call.argument<String>("text") ?: "",
++                    publicText = call.argument<String>("publicText") ?: AppStrings.get(appContext, R.string.notify_new_reminder),
++                    sessionId = sessionId,
++                    host = call.argument<String>("host") ?: "",
++                    kind = call.argument<String>("kind") ?: "",
++                    eventId = call.argument<String>("eventId"),
++                    canApprove = call.argument<Boolean>("canApprove") == true,
++                    fullText = call.argument<String>("fullText"),
+                 )
+-                result.success(null)
++                if (!BuildConfig.ROOT_RUNTIME) {
++                    notifier.show(post)
++                    result.success(null)
++                    return
++                }
++                val request = notifier.request(post)
++                Thread({
++                    val outcome = runCatching { notifier.showBlocking(request) }.getOrDefault(ShowOutcome.DENIED)
++                    Handler(Looper.getMainLooper()).post {
++                        result.success(
++                            when (outcome) {
++                                ShowOutcome.DELIVERED -> mapOf("delivered" to true)
++                                ShowOutcome.CANCELLED -> mapOf("delivered" to false, "reason" to "cancelled")
++                                ShowOutcome.DENIED -> mapOf("delivered" to false, "reason" to "denied")
++                            },
++                        )
++                    }
++                }, "dsh-notify-show").start()
+             }
+             "actionResult" -> {
+                 val group = call.argument<String>("group")
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/NotificationGate.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/NotificationGate.kt
+index 037b14e6..b0a0d464 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/NotificationGate.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/NotificationGate.kt
+@@ -12,6 +12,8 @@ import android.content.IntentFilter
+ import android.os.Build
+ import android.net.Uri
+ import io.github.ccch1mneyyy.dsh_app.R
++import io.github.ccch1mneyyy.dsh_app.BuildConfig
++import io.github.ccch1mneyyy.dsh_app.notify.NotifyPostGate
+ import io.github.ccch1mneyyy.dsh_app.shortcuts.EntryActivity
+ import java.util.concurrent.CountDownLatch
+ import java.util.concurrent.TimeUnit
+@@ -36,7 +38,14 @@ class NotificationGate(
+     private val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+     private val ids = AtomicInteger(4200)
+ 
++    /** Readback only: reports what the OS would show without creating anything. */
++    fun readAvailable(): Boolean = runCatching {
++        channelAvailable(CHANNEL_CONFIRM, NotificationManager.IMPORTANCE_HIGH)
++    }.getOrDefault(false)
++
++    /** Active prompt path: prepare the channel when it is allowed, then report. */
+     fun available(): Boolean = runCatching {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return@runCatching false
+         ensureChannel()
+         channelAvailable(CHANNEL_CONFIRM, NotificationManager.IMPORTANCE_HIGH)
+     }.getOrDefault(false)
+@@ -161,6 +170,7 @@ class NotificationGate(
+ 
+     /** A distinct result notification, independent of ordinary chat notification preferences. */
+     fun notifyFinished(taskId: Long, sessionId: String?, host: String?): Boolean = runCatching {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return false
+         if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel(CHANNEL_RESULT,
+             AppStrings.get(app, R.string.phone_prompt_result_channel), NotificationManager.IMPORTANCE_HIGH))
+         if (!channelAvailable(CHANNEL_RESULT, NotificationManager.IMPORTANCE_MIN)) return false
+@@ -188,6 +198,7 @@ class NotificationGate(
+         channel: String,
+         ongoing: Boolean = false,
+     ): String? {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return null
+         ensureChannel()
+         val id = ids.incrementAndGet()
+         val action = "${app.packageName}.PHONE_GATE." + PhoneBridge.hex(16)
+@@ -244,6 +255,7 @@ class NotificationGate(
+     }
+ 
+     private fun ensureChannel() {
++        if (BuildConfig.ROOT_RUNTIME && !NotifyPostGate.ready(app)) return
+         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+         nm.createNotificationChannel(
+             NotificationChannel(CHANNEL_CONFIRM, AppStrings.get(app, R.string.overlay_channel), NotificationManager.IMPORTANCE_HIGH).apply {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
+index 7846e7f2..bd561a53 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
+@@ -441,7 +441,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+         "a11y" to linkedMapOf("enabled" to a11yEnabledInSettings(), "serviceConnected" to (PhoneRegistry.mainDriver != null)),
+         "overlay" to (PhoneRegistry.overlayGate != null),
+         "notifications" to nm.areNotificationsEnabled(),
+-        "confirmationNotifications" to notificationGate.available(),
++        "confirmationNotifications" to if (BuildConfig.ROOT_RUNTIME) notificationGate.readAvailable() else notificationGate.available(),
+         "background" to backgroundStatus(),
+         "a11yKeeper" to keeperStatus(),
+         "task" to tasks.snapshot().toMap(),
+@@ -531,7 +531,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+     private fun pushIfChanged(force: Boolean) {
+         if (sinks.isEmpty()) return
+         val s = try {
+-            status()
++            passiveStatus()
+         } catch (_: Exception) {
+             return
+         }
+@@ -540,6 +540,11 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+         main.post { sinks.forEach { runCatching { it(s) } } }
+     }
+ 
++    /** The event-map variant of [status] with the same pure notification readback. */
++    private fun passiveStatus(): Map<String, Any?> = status().toMutableMap().apply {
++        this["confirmationNotifications"] = if (BuildConfig.ROOT_RUNTIME) notificationGate.readAvailable() else notificationGate.available()
++    }
++
+     /** Every 2 s: end idle tasks; 自动恢复无障碍; push status changes we can't observe (accessibility connecting). */
+     private fun tick() {
+         try {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
+index a98d30bd..b0a50159 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
+@@ -282,6 +282,23 @@ class BackgroundControl private constructor(context: Context) {
+         }
+     }
+ 
++    /** Root startup preflight: the real root backend this call prepared, else null. */
++    fun prepareRootForStartup(mayStart: () -> Boolean): PrivilegedChannel? {
++        if (!BuildConfig.ROOT_RUNTIME) return null
++        return RootStartupPreparation.prepare(
++            mayStart = mayStart,
++            connect = root::start,
++            grantSelf = root::grantSelf,
++            alive = { it.alive() },
++            notificationsGranted = ::notificationsGranted,
++        )
++    }
++
++    /** POST_NOTIFICATIONS readback, the one hard startup gate on Android 13+. */
++    fun notificationsGranted(): Boolean =
++        Build.VERSION.SDK_INT < 33 ||
++            app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
++
+     private fun selfPermissionsGranted(): Boolean {
+         val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+         return selfGrantStateComplete(
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedCommands.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedCommands.kt
+index 20225708..b15a774a 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedCommands.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedCommands.kt
+@@ -11,12 +11,8 @@ object PrivilegedCommands {
+     private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+ }
+ 
+-/** `su -c` takes exactly one shell command on Magisk, KernelSU and APatch. */
++/** The managers start their default shell; the fixed app_process command goes through stdin. */
+ internal object RootCommands {
+     val suEntries = listOf("su", "/system/bin/su", "/debug_ramdisk/su")
+-
+-    fun appProcess(sourceDir: String, splitSourceDirs: List<String> = emptyList()): List<List<String>> =
+-        suEntries.map { entry ->
+-            listOf(entry, "-c", PrivilegedCommands.appProcess(sourceDir, splitSourceDirs))
+-        }
++    fun shell(): List<List<String>> = suEntries.map { listOf(it) }
+ }
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootProcess.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootProcess.kt
+index a9f9d492..3fb55018 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootProcess.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootProcess.kt
+@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
+ import kotlin.concurrent.thread
+ 
+ /** A root child on private pipes. Only fixed reason codes leave it, never what su printed. */
+-internal class RootProcess private constructor(private val process: Process) : Closeable {
++internal class RootProcess private constructor(private val process: Process, private val bootstrap: String? = null) : Closeable {
+     private val closed = AtomicBoolean(false)
+     private val io = Executors.newSingleThreadExecutor { task -> Thread(task, "dsh-root-pipe").apply { isDaemon = true } }
+     private var synced = false
+@@ -27,6 +27,10 @@ internal class RootProcess private constructor(private val process: Process) : C
+ 
+     fun exchange(request: ByteArray, timeoutMs: Long): ByteArray = bounded(timeoutMs) {
+         if (!synced) {
++            bootstrap?.let {
++                process.outputStream.write((it + "\n").toByteArray(Charsets.UTF_8))
++                process.outputStream.flush()
++            }
+             if (!Frames.syncToMagic(process.inputStream)) throw IOException("rootStartFailed")
+             synced = true
+         }
+@@ -63,10 +67,10 @@ internal class RootProcess private constructor(private val process: Process) : C
+     }
+ 
+     companion object {
+-        fun launch(command: List<String>, spawn: (List<String>) -> Process = { ProcessBuilder(it).start() }): RootProcess =
+-            try { RootProcess(spawn(command)) } catch (_: Exception) { throw IOException("rootStartFailed") }
++        fun launch(command: List<String>, bootstrap: String? = null, spawn: (List<String>) -> Process = { ProcessBuilder(it).start() }): RootProcess =
++            try { RootProcess(spawn(command), bootstrap) } catch (_: Exception) { throw IOException("rootStartFailed") }
+ 
+-        fun launchEach(commands: List<List<String>>, spawn: (List<String>) -> Process = { ProcessBuilder(it).start() }): RootProcess {
++        fun launchEach(commands: List<List<String>>, bootstrap: String? = null, spawn: (List<String>) -> Process = { ProcessBuilder(it).start() }): RootProcess {
+             var lastError: IOException? = null
+             for (command in commands) {
+                 val process = try {
+@@ -75,7 +79,7 @@ internal class RootProcess private constructor(private val process: Process) : C
+                     lastError = IOException("rootStartFailed")
+                     continue
+                 }
+-                return RootProcess(process)
++                return RootProcess(process, bootstrap)
+             }
+             throw lastError ?: IOException("rootStartFailed")
+         }
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootStarter.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootStarter.kt
+index bb8031f5..eebf0635 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootStarter.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootStarter.kt
+@@ -1,5 +1,4 @@
+-// Root app_process path. Magisk/KernelSU/APatch command syntax checked against upstream
+-// source; authorization UI, SELinux and display behavior have NOT been verified on devices.
++// Root app_process transport over the manager's default shell.
+ package io.github.ccch1mneyyy.dsh_app.phone.background
+ 
+ import android.content.Context
+@@ -50,7 +49,10 @@ class RootStarter(private val context: Context, private val onChanged: () -> Uni
+         if (!stillAccepted) { onChanged(); return@start null }
+         val info = context.applicationInfo
+         val process = try {
+-            RootProcess.launchEach(RootCommands.appProcess(info.sourceDir, info.splitSourceDirs?.toList().orEmpty()))
++            RootProcess.launchEach(
++                RootCommands.shell(),
++                bootstrap = PrivilegedCommands.appProcess(info.sourceDir, info.splitSourceDirs?.toList().orEmpty()),
++            )
+         } catch (error: Exception) {
+             synchronized(guard) { if (state.current(ticket)) { pendingAllowed = null; state.finish(ticket, reason(error)) } }
+             onChanged()
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt
+index 25d4448a..3e2eac30 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt
+@@ -15,6 +15,7 @@ import android.net.Network
+ import android.os.Build
+ import android.os.IBinder
+ import android.os.PowerManager
++import io.github.ccch1mneyyy.dsh_app.BuildConfig
+ import io.github.ccch1mneyyy.dsh_app.MainActivity
+ import io.github.ccch1mneyyy.dsh_app.R
+ import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
+@@ -27,6 +28,7 @@ class DshService : Service() {
+     private var installSink: RuntimeController.EventSink? = null
+     private var installPercent = -1
+     private var installUpgrade = false
++    private val installation = InstallServiceLifecycle()
+ 
+     override fun onBind(intent: Intent?): IBinder? = null
+ 
+@@ -34,40 +36,47 @@ class DshService : Service() {
+         val controller = RuntimeController.get(this)
+         when (intent?.action) {
+             ACTION_INSTALL -> {
+-                // First unpack or an upgrade: keep the process (and the CPU) up until it is done.
+-                ensureChannel(this)
+-                installUpgrade = intent.getBooleanExtra("upgrade", false)
+-                installPercent = -1
+-                // The last unpack's "ready" / "stopped" is old news now.
+-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(INSTALL_ALERT_ID)
+-                foreground(buildInstallNotification(this, installUpgrade, installPercent))
+-                acquireWakeLock()
+-                if (installSink == null) {
+-                    val sink = RuntimeController.EventSink { event ->
+-                        if (event["type"] == "progress") {
+-                            val done = (event["done"] as? Number)?.toLong() ?: 0L
+-                            val total = (event["total"] as? Number)?.toLong() ?: 0L
+-                            val percent = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else -1
+-                            if (percent != installPercent) {
+-                                installPercent = percent
+-                                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-                                nm.notify(NOTIFICATION_ID, buildInstallNotification(this, installUpgrade, percent))
++                val ticket = intent.getLongExtra(EXTRA_TICKET, 0L)
++                if (!controller.acceptService(ticket, install = true)) { rejectStaleStart(startId); return START_NOT_STICKY }
++                installation.begin(ticket, foreground = {
++                    // First unpack or an upgrade: keep the process (and the CPU) up until it is done.
++                    ensureChannel(this)
++                    installUpgrade = intent.getBooleanExtra("upgrade", false)
++                    installPercent = -1
++                    // The last unpack's "ready" / "stopped" is old news now.
++                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(INSTALL_ALERT_ID)
++                    foreground(buildInstallNotification(this, installUpgrade, installPercent))
++                    acquireWakeLock()
++                    if (installSink == null) {
++                        val sink = RuntimeController.EventSink { event ->
++                            if (event["type"] == "progress") {
++                                val done = (event["done"] as? Number)?.toLong() ?: 0L
++                                val total = (event["total"] as? Number)?.toLong() ?: 0L
++                                val percent = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else -1
++                                if (percent != installPercent) {
++                                    installPercent = percent
++                                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++                                    nm.notify(NOTIFICATION_ID, buildInstallNotification(this, installUpgrade, percent))
++                                }
+                             }
+                         }
++                        installSink = sink
++                        controller.addSink(sink)
+                     }
+-                    installSink = sink
+-                    controller.addSink(sink)
+-                }
++                }, ready = { controller.installServiceReady(ticket) })
+                 return START_NOT_STICKY
+             }
+             ACTION_INSTALL_DONE -> {
+-                installSink?.let { controller.removeSink(it) }
+-                installSink = null
+-                if (controller.phase != RuntimeController.Phase.STARTING && controller.phase != RuntimeController.Phase.RUNNING) {
+-                    stopForegroundCompat()
+-                    stopSelf(startId)
++                val finished = installation.finish(intent.getLongExtra(EXTRA_TICKET, 0L)) {
++                    installSink?.let { controller.removeSink(it) }
++                    installSink = null
++                    if (controller.phase != RuntimeController.Phase.STARTING && controller.phase != RuntimeController.Phase.RUNNING) {
++                        stopForegroundCompat()
++                        stopSelf(startId)
++                    }
++                    postInstallAlert(this, intent.getBooleanExtra(EXTRA_INSTALL_OK, true))
+                 }
+-                postInstallAlert(this, intent.getBooleanExtra(EXTRA_INSTALL_OK, true))
++                if (!finished) rejectStaleStart(startId)
+                 return START_NOT_STICKY
+             }
+             ACTION_PHONE_STOP -> {
+@@ -85,6 +94,8 @@ class DshService : Service() {
+                 return START_NOT_STICKY
+             }
+             else -> {
++                val ticket = intent?.getLongExtra(EXTRA_TICKET, 0L) ?: 0L
++                if (!controller.acceptService(ticket, install = false)) { rejectStaleStart(startId); return START_NOT_STICKY }
+                 ensureChannel(this)
+                 val notification = buildNotification(this, controller)
+                 foreground(notification)
+@@ -98,6 +109,10 @@ class DshService : Service() {
+         return START_NOT_STICKY
+     }
+ 
++    private fun rejectStaleStart(startId: Int) {
++        if (!running && !installation.hasActive) stopSelf(startId)
++    }
++
+     override fun onDestroy() {
+         running = false
+         installSink?.let { RuntimeController.get(this).removeSink(it) }
+@@ -174,6 +189,8 @@ class DshService : Service() {
+ 
+         /** With [ACTION_INSTALL_DONE]: the unpack finished (true) or stopped. */
+         const val EXTRA_INSTALL_OK = "ok"
++        /** The one-shot ticket the controller stamped on install/start intents. */
++        const val EXTRA_TICKET = "ticket"
+         private const val CHANNEL_ID = "dsh-runtime"
+         private const val NOTIFICATION_ID = 3080
+         private const val ALERT_ID = 3081
+@@ -188,6 +205,7 @@ class DshService : Service() {
+ 
+         /** The unpack ended while the app was away: ready, or stopped (see [InstallAlert]). */
+         private fun postInstallAlert(context: Context, ok: Boolean) {
++            if (BuildConfig.ROOT_RUNTIME && !io.github.ccch1mneyyy.dsh_app.notify.NotifyPostGate.ready(context)) return
+             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+             val alert = InstallAlert.choose(ok, MainActivity.inForeground, nm.areNotificationsEnabled()) ?: return
+             nm.createNotificationChannel(
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+index 8efca3e6..4bd43a1f 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+@@ -63,7 +63,17 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     @Volatile private var error: String? = null
+     @Volatile private var pendingEnv: Map<String, String> = emptyMap()
+     @Volatile private var pendingPhoneStorage = false
+-    @Volatile private var rootSelfGrantsDone = false
++    internal val rootStartupGate = RootStartupGate()
++    private class PendingInstall(
++        val ticket: RootStartupGate.Ticket,
++        val dropKept: Boolean,
++        val unpack: Boolean,
++        private val onDone: (Throwable?) -> Unit,
++    ) {
++        private val finished = java.util.concurrent.atomic.AtomicBoolean()
++        fun finish(error: Throwable?) { if (finished.compareAndSet(false, true)) onDone(error) }
++    }
++    private var pendingInstall: PendingInstall? = null
+     /** Whether the managed AGENTS.md tells the model about ```dsh-ui views (settings, on by default). */
+     @Volatile private var pendingVisualReplies = true
+ 
+@@ -150,6 +160,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         "launchSpawned" to (lastLaunch?.spawned == true),
+         "launchFailureReason" to lastLaunch?.failureReason,
+         "tidyingFiles" to tidyingFiles,
++        "rootRuntime" to BuildConfig.ROOT_RUNTIME,
+     )
+ 
+     private fun directEngine() = DirectLaunch.Preference(
+@@ -182,44 +193,113 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     }
+ 
+     /** [dropKept]: give up what a reset kept but cannot be put back (see [KeepFailed]). */
+-    fun install(dropKept: Boolean = false, onDone: (Throwable?) -> Unit) {
+-        if (phase == Phase.INSTALLING) return onDone(null)
++    @Synchronized fun install(dropKept: Boolean = false, onDone: (Throwable?) -> Unit) {
++        if (phase == Phase.INSTALLING || resetting) {
++            onDone(IllegalStateException("install busy"))
++            return
++        }
+         if (installer.isCurrent() && phase != Phase.ERROR) {
+             if (phase == Phase.NOT_INSTALLED) setPhase(Phase.INSTALLED)
+-            if (BuildConfig.ROOT_RUNTIME) ensureRootSelfGrants()
+-            return onDone(null)
++            onDone(null)
++            return
+         }
++        val upgrade = installer.installedVersion() != null
++        val ticket = rootStartupGate.begin(RootStartupGate.Kind.INSTALL)
++        val request = PendingInstall(ticket, dropKept, true, onDone)
++        pendingInstall = request
+         setPhase(Phase.INSTALLING)
++        prepareRootRun(ticket) { accepted ->
++            if (!accepted) {
++                if (pendingInstall?.ticket == ticket) pendingInstall = null
++                if (rootStartupGate.current(ticket)) {
++                    error = "root unavailable"
++                    setPhase(Phase.ERROR)
++                }
++                request.finish(IllegalStateException(if (rootStartupGate.current(ticket)) "root unavailable" else "cancelled"))
++                return@prepareRootRun
++            }
++            runCatching {
++                rootStartupGate.dispatch(ticket) {
++                    val intent = Intent(app, DshService::class.java).setAction(DshService.ACTION_INSTALL)
++                        .putExtra("upgrade", upgrade).putExtra(DshService.EXTRA_TICKET, ticket.id)
++                    sendForegroundService(intent)
++                }
++            }.onFailure { failure ->
++                if (pendingInstall?.ticket == ticket) pendingInstall = null
++                error = "install failed: ${failure.message}"
++                setPhase(Phase.ERROR)
++                rootStartupGate.invalidate()
++                request.finish(failure)
++            }
++        }
++    }
++
++    internal fun acceptService(ticket: Long, install: Boolean): Boolean {
++        if (!rootStartupGate.consume(ticket, if (install) RootStartupGate.Kind.INSTALL else RootStartupGate.Kind.START)) return false
++        if (BuildConfig.ROOT_RUNTIME && !io.github.ccch1mneyyy.dsh_app.notify.NotifyPostGate.ready(app)) {
++            error = "notification permission unavailable"
++            setPhase(Phase.ERROR)
++            val request = pendingInstall?.takeIf { it.ticket.id == ticket }
++            if (request != null) pendingInstall = null
++            request?.finish(IllegalStateException(error))
++            return false
++        }
++        return true
++    }
++
++    private fun cancelPendingInstall() {
++        val request = pendingInstall ?: return
++        pendingInstall = null
++        request.finish(IllegalStateException("cancelled"))
++    }
++
++    /** Called only after the matching service has entered foreground and acquired its wake lock. */
++    internal fun installServiceReady(id: Long) {
++        val request = pendingInstall?.takeIf { it.ticket.id == id } ?: return
++        pendingInstall = null
++        startInstall(request)
++    }
++
++    private fun startInstall(request: PendingInstall) {
+         worker.execute {
++            var installError: Throwable? = null
+             try {
+-                log("[dsh-app] unpacking runtime ${manifest.runtimeVersion} (${manifest.abi})", "system")
+-                val started = System.currentTimeMillis()
+-                if (dropKept) log("[dsh-app] installing without what could not be kept", "system")
+-                installer.install(dropKept) { done, total ->
+-                    emit(mapOf("type" to "progress", "step" to "extract", "done" to done, "total" to total))
++                check(rootStartupGate.current(request.ticket)) { "cancelled" }
++                if (request.unpack) {
++                    log("[dsh-app] unpacking runtime ${manifest.runtimeVersion} (${manifest.abi})", "system")
++                    val started = System.currentTimeMillis()
++                    installer.install(request.dropKept) { done, total ->
++                        check(rootStartupGate.current(request.ticket)) { "cancelled" }
++                        emit(mapOf("type" to "progress", "step" to "extract", "done" to done, "total" to total))
++                    }
++                    log("[dsh-app] runtime ready in ${(System.currentTimeMillis() - started) / 1000}s", "system")
++                }
++                if (rootStartupGate.current(request.ticket)) {
++                    error = null
++                    strikes = 0
++                    failure = null
++                    prefs.edit().putInt(K_STRIKES, 0).remove(K_FAILURE).apply()
++                    setPhase(Phase.INSTALLED)
+                 }
+-                log("[dsh-app] runtime ready in ${(System.currentTimeMillis() - started) / 1000}s", "system")
+-                ensureRootSelfGrants()
+-                error = null
+-                // A new runtime may well fix what failed before.
+-                strikes = 0
+-                failure = null
+-                prefs.edit().putInt(K_STRIKES, 0).remove(K_FAILURE).apply()
+-                setPhase(Phase.INSTALLED)
+-                main.post { onDone(null) }
+             } catch (e: Throwable) {
+-                error = "install failed: ${e.message}"
+-                log("[dsh-app] ${error}", "system")
+-                setPhase(Phase.ERROR)
+-                main.post { onDone(e) }
++                installError = e
++                if (rootStartupGate.current(request.ticket)) {
++                    error = "install failed: ${e.message}"
++                    log("[dsh-app] $error", "system")
++                    setPhase(Phase.ERROR)
++                }
++            }
++            val outcome = installError
++            main.post {
++                // This request reached foreground; only its service may finish its notification.
++                app.startService(Intent(app, DshService::class.java).setAction(DshService.ACTION_INSTALL_DONE)
++                    .putExtra(DshService.EXTRA_TICKET, request.ticket.id)
++                    .putExtra(DshService.EXTRA_INSTALL_OK, outcome == null))
++                request.finish(outcome)
+             }
+         }
+     }
+ 
+-    /**
+-     * Starts the foreground service, which calls [startProcess]. [mode] is "safe", "normal"
+-     * (leaving safe mode starts a two-minute trial) or null to keep the current mode.
+-     */
+     fun start(
+         env: Map<String, String>,
+         phoneStorage: Boolean = false,
+@@ -228,26 +308,47 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     ) {
+         pendingPhoneStorage = phoneStorage
+         pendingVisualReplies = visualReplies
+-        if (phase == Phase.RUNNING || phase == Phase.STARTING) return
++        if (phase in setOf(Phase.RUNNING, Phase.STARTING, Phase.INSTALLING, Phase.STOPPING) || resetting) return
+         pendingEnv = env
+         val next = SafePolicy.onStartRequest(safeState, mode)
+-        if (next != safeState) {
+-            setSafeState(next, if (next == SafeState.ON) SafePolicy.REASON_MANUAL else safeReason)
++        if (next != safeState) setSafeState(next, if (next == SafeState.ON) SafePolicy.REASON_MANUAL else safeReason)
++        val ticket = rootStartupGate.begin(RootStartupGate.Kind.START)
++        setPhase(Phase.STARTING)
++        prepareRootRun(ticket) { accepted ->
++            if (!accepted) {
++                if (rootStartupGate.current(ticket)) {
++                    error = "root unavailable"
++                    setPhase(Phase.ERROR)
++                }
++                return@prepareRootRun
++            }
++            runCatching {
++                rootStartupGate.dispatch(ticket) {
++                    sendForegroundService(Intent(app, DshService::class.java).setAction(DshService.ACTION_START)
++                        .putExtra(DshService.EXTRA_TICKET, ticket.id))
++                }
++            }.onFailure {
++                error = "start failed: ${it.message}"
++                setPhase(Phase.ERROR)
++            }
+         }
+-        val intent = Intent(app, DshService::class.java).setAction(DshService.ACTION_START)
++    }
++
++    private fun sendForegroundService(intent: Intent) {
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) app.startForegroundService(intent) else app.startService(intent)
+     }
+ 
+-    /** A one-shot root self-grant, off the main thread: every first-ready path converges here,
+-     *  and plain stop-back-to-INSTALLED phases never touch it. */
+-    private fun ensureRootSelfGrants() {
+-        if (rootSelfGrantsDone || !BuildConfig.ROOT_RUNTIME) return
+-        rootSelfGrantsDone = true
+-        worker.execute {
+-            if (!PhoneControl.get(app).background.autoGrantSelfPermissionsWithRoot { true }) {
+-                log("[dsh-app] root self-grant left some permissions ungranted", "system")
+-            }
++    private fun prepareRootRun(ticket: RootStartupGate.Ticket, ready: (Boolean) -> Unit) {
++        if (!BuildConfig.ROOT_RUNTIME) {
++            rootStartupGate.prepare(ticket, { it() }, { it() }, { true }, ready)
++            return
+         }
++        rootStartupGate.prepare(ticket,
++            execute = { action -> Thread({ action() }, "dsh-root-startup").start() },
++            deliver = { action -> main.post { action() } },
++            preparation = { current -> PhoneControl.get(app).background.prepareRootForStartup(current) != null },
++            ready = ready,
++        )
+     }
+ 
+     /**
+@@ -267,7 +368,14 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     }
+ 
+     fun stop() {
++        stopGen = runGen
+         managedSkillGate.stop(runGen)
++        rootStartupGate.invalidate()
++        if (phase == Phase.INSTALLING) {
++            setPhase(if (installer.isCurrent()) Phase.INSTALLED else Phase.NOT_INSTALLED)
++        }
++        cancelPendingInstall()
++        Thread({ PhoneControl.get(app).background.cancelUnwantedPending() }, "dsh-root-cancel").start()
+         val intent = Intent(app, DshService::class.java).setAction(DshService.ACTION_STOP)
+         app.startService(intent)
+     }
+@@ -338,11 +446,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+             var launched: DshProcess? = null
+             try {
+                 noteDns(GuestSetup.writeResolvConf(app, installer.rootfs), DnsConfigSource.START)
+-                // Root builds take the fixed self grants first (storage for the output folders),
+-                // so 访问手机文件 planned below takes effect on this start, not after a restart.
+-                if (BuildConfig.ROOT_RUNTIME && !PhoneControl.get(app).background.autoGrantSelfPermissionsWithRoot { true }) {
+-                    log("[dsh-app] root self-grant left the storage permission ungranted", "system")
+-                }
+                 val storage = pendingPhoneStorage && PhoneStorage.isGranted(app) && PhoneStorage.binds().isNotEmpty()
+                 if (!PhoneStorage.syncShortcut(installer.rootfs, storage)) {
+                     log("[dsh-app] could not ${if (storage) "create" else "remove"} the phone storage shortcut in the guest home; the directory may be root-owned", "system")
+@@ -412,6 +515,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     }
+ 
+     @Synchronized internal fun stopProcess() {
++        rootStartupGate.invalidate()
+         if (phase == Phase.INSTALLING) return
+         stopGen = runGen
+         val p = process
+@@ -478,7 +582,10 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+      */
+     fun reset(keep: Set<ResetKeep> = emptySet(), onDone: (Throwable?) -> Unit) {
+         stopGen = runGen
++        rootStartupGate.invalidate()
+         resetting = true
++        cancelPendingInstall()
++        Thread({ PhoneControl.get(app).background.cancelUnwantedPending() }, "dsh-root-cancel").start()
+         setPhase(Phase.STOPPING)
+         worker.execute {
+             try {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt
+index 9092aebc..d44069c4 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt
+@@ -91,15 +91,7 @@ class RuntimePlugin :
+             "install" -> {
+                 // A second call must not end the running unpack's foreground service.
+                 if (controller.phase == RuntimeController.Phase.INSTALLING) return result.error("install_busy", null, null)
+-                val intent = Intent(appContext, DshService::class.java).setAction(DshService.ACTION_INSTALL)
+-                    .putExtra("upgrade", controller.status()["installedVersion"] != null)
+-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appContext.startForegroundService(intent)
+-                else appContext.startService(intent)
+                 controller.install(dropKept = call.argument<Boolean>("dropKept") == true) { error ->
+-                    appContext.startService(
+-                        Intent(appContext, DshService::class.java).setAction(DshService.ACTION_INSTALL_DONE)
+-                            .putExtra(DshService.EXTRA_INSTALL_OK, error == null),
+-                    )
+                     if (error == null) result.success(null) else result.error("install_failed", error.message, null)
+                 }
+             }
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootBackendTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootBackendTest.kt
+index 9b129da9..6a507e4e 100644
+--- a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootBackendTest.kt
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/RootBackendTest.kt
+@@ -8,14 +8,8 @@ import java.util.concurrent.TimeUnit
+ import java.util.concurrent.atomic.AtomicReference
+ 
+ class RootBackendTest {
+-    @Test fun commandHasOneShellArgumentAndFixedEntrypoint() {
+-        val argv = RootCommands.appProcess("/data/app/base.apk", listOf("/data/app/split.apk"))
+-        assertEquals(listOf("su", "/system/bin/su", "/debug_ramdisk/su"), argv.map { it.first() })
+-        for (candidate in argv) {
+-            assertEquals(3, candidate.size)
+-            assertEquals("-c", candidate[1])
+-            assertEquals("CLASSPATH='/data/app/base.apk:/data/app/split.apk' exec /system/bin/app_process /system/bin io.github.ccch1mneyyy.dsh_app.phone.background.PrivilegedDisplayMain", candidate[2])
+-        }
++    @Test fun suEntriesStartDefaultShellWithoutCommandFlags() {
++        assertEquals(listOf(listOf("su"), listOf("/system/bin/su"), listOf("/debug_ramdisk/su")), RootCommands.shell())
+     }
+     @Test fun shellQuotesOsPathsWithoutExecutingTheirContents() {
+         val marker = File.createTempFile("root-command-", ".must-not-exist").apply { delete() }
+diff --git a/app/lib/dev/pet_probe_support.dart b/app/lib/dev/pet_probe_support.dart
+index 3b06a032..ad965963 100644
+--- a/app/lib/dev/pet_probe_support.dart
++++ b/app/lib/dev/pet_probe_support.dart
+@@ -302,14 +302,20 @@ class FakeNotifyChannel extends NotifyChannel {
+   Future<NotifySystemStatus> status() async => system;
+ 
+   @override
+-  Future<void> show(NotifyPost post) async => shown.add(post);
++  Future<NotifyShowResult> show(NotifyPost post, {bool Function()? stillCurrent}) async {
++    if (stillCurrent?.call() == false) {
++      return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    }
++    shown.add(post);
++    return const NotifyShowResult.success();
++  }
+ 
+   @override
+-  Future<bool> tryShow(NotifyPost post, {bool Function()? stillCurrent}) async {
++  Future<bool> tryShow(NotifyPost post, {bool Function()? stillCurrent, bool rootRuntime = false}) async {
+     if (stillCurrent?.call() == false) return false;
++    if (rootRuntime) return (await show(post, stillCurrent: stillCurrent)).delivered;
+     if (!system.native || !system.enabled || !(post.attention ? system.attention : system.done)) return false;
+-    await show(post);
+-    return true;
++    return (await show(post, stillCurrent: stillCurrent)).delivered;
+   }
+ 
+   @override
+diff --git a/app/lib/notify/notify_channel.dart b/app/lib/notify/notify_channel.dart
+index 74f02062..13352343 100644
+--- a/app/lib/notify/notify_channel.dart
++++ b/app/lib/notify/notify_channel.dart
+@@ -12,6 +12,29 @@ import 'package:flutter/services.dart';
+ import '../state/hosts_state.dart';
+ import 'live_activity.dart';
+ 
++/// Whether a notification post reached the native notification manager.
++class NotifyShowResult {
++  const NotifyShowResult({required this.delivered, this.reason});
++
++  const NotifyShowResult.success() : this(delivered: true);
++
++  factory NotifyShowResult.fromPlatform(Object? raw) {
++    if (raw == null) return const NotifyShowResult.success();
++    if (raw is! Map) return const NotifyShowResult(delivered: false);
++    return NotifyShowResult(
++      delivered: raw['delivered'] == true,
++      reason: switch (raw['reason']) {
++        'denied' => 'denied',
++        'cancelled' => 'cancelled',
++        _ => null,
++      },
++    );
++  }
++
++  final bool delivered;
++  final String? reason;
++}
++
+ /// Whether the system lets DSH's chat notifications through.
+ class NotifySystemStatus {
+   const NotifySystemStatus({this.native = true, this.enabled = true, this.done = true, this.attention = true});
+@@ -262,18 +285,41 @@ class NotifyChannel {
+     }
+   }
+ 
+-  Future<void> show(NotifyPost post) => _call('show', post.toMap());
++  /// Posts a notification. Root builds may wait here for the Root manager; callers
++  /// decide how a failed delivery remains available in the app.
++  Future<NotifyShowResult> show(NotifyPost post, {bool Function()? stillCurrent}) async {
++    if (stillCurrent?.call() == false) {
++      return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    }
++    try {
++      final raw = await _methods.invokeMethod<Object?>('show', post.toMap());
++      if (stillCurrent?.call() == false) {
++        return const NotifyShowResult(delivered: false, reason: 'cancelled');
++      }
++      return NotifyShowResult.fromPlatform(raw);
++    } on MissingPluginException {
++      return const NotifyShowResult(delivered: false);
++    } on PlatformException {
++      return const NotifyShowResult(delivered: false);
++    }
++  }
+ 
+   /// An operational return path: report whether the native post was accepted.
+   /// This cannot prove that an OEM actually displayed the notification.
+-  Future<bool> tryShow(NotifyPost post, {bool Function()? stillCurrent}) async {
++  Future<bool> tryShow(NotifyPost post, {bool Function()? stillCurrent, bool rootRuntime = false}) async {
+     try {
+-      if (stillCurrent?.call() == false) return false;
++      if (stillCurrent?.call() == false) {
++        return false;
++      }
++      if (rootRuntime) {
++        return (await show(post, stillCurrent: stillCurrent)).delivered;
++      }
+       final system = await status().timeout(const Duration(seconds: 2));
+-      if (stillCurrent?.call() == false) return false;
++      if (stillCurrent?.call() == false) {
++        return false;
++      }
+       if (!system.native || !system.enabled || !(post.attention ? system.attention : system.done)) return false;
+-      await _methods.invokeMethod<void>('show', post.toMap()).timeout(const Duration(seconds: 3));
+-      return true;
++      return (await show(post, stillCurrent: stillCurrent).timeout(const Duration(seconds: 3))).delivered;
+     } on MissingPluginException {
+       return false;
+     } on PlatformException {
+diff --git a/app/lib/runtime/runtime_bridge.dart b/app/lib/runtime/runtime_bridge.dart
+index ae946580..dabadf6f 100644
+--- a/app/lib/runtime/runtime_bridge.dart
++++ b/app/lib/runtime/runtime_bridge.dart
+@@ -171,6 +171,7 @@ class RuntimeStatus {
+     this.launchSpawned = false,
+     this.launchFailureReason,
+     this.tidyingFiles = false,
++    this.rootRuntime = false,
+   });
+ 
+   const RuntimeStatus.unknown() : this(phase: RuntimePhase.notInstalled);
+@@ -232,6 +233,9 @@ class RuntimeStatus {
+   final bool launchSpawned;
+   final String? launchFailureReason;
+ 
++  /// The Android app was built with the Root runtime variant.
++  final bool rootRuntime;
++
+   /// The start in progress has been turning PRoot's fake hard links into real
+   /// files for more than a moment (once per install, before Direct launch).
+   final bool tidyingFiles;
+@@ -298,6 +302,7 @@ class RuntimeStatus {
+     launchSpawned: map['launchSpawned'] == true,
+     launchFailureReason: map['launchFailureReason'] as String?,
+     tidyingFiles: map['tidyingFiles'] == true,
++    rootRuntime: map['rootRuntime'] == true,
+   );
+ }
+ 
+diff --git a/app/lib/state/access_state.dart b/app/lib/state/access_state.dart
+index 1f296234..62b8aa74 100644
+--- a/app/lib/state/access_state.dart
++++ b/app/lib/state/access_state.dart
+@@ -206,8 +206,8 @@ class AccessReadings {
+   };
+ 
+   /// Android's 「受限制的设置」 may stand in front of the accessibility switch.
+-  bool get mayNeedRestricted => PhoneDevice(sdkInt: sdk, sideloaded: sideloaded, restricted: restricted)
+-      .mayNeedRestrictedSettings;
++  bool get mayNeedRestricted =>
++      PhoneDevice(sdkInt: sdk, sideloaded: sideloaded, restricted: restricted).mayNeedRestrictedSettings;
+ }
+ 
+ /// [item]'s state from [readings]; null when this phone can't tell (the
+@@ -287,11 +287,13 @@ class SystemAccessDriver implements AccessDriver {
+     final phone = ref.read(phoneProvider.notifier);
+     final pet = ref.read(petOverlayProvider.notifier);
+     final info = _safe(() => ref.read(backgroundSettingsProvider.future));
+-    final mic = _safe(() async => switch (await _voice.invokeMethod<String>('permission')) {
+-      'granted' => true,
+-      'denied' => false,
+-      _ => null,
+-    });
++    final mic = _safe(
++      () async => switch (await _voice.invokeMethod<String>('permission')) {
++        'granted' => true,
++        'denied' => false,
++        _ => null,
++      },
++    );
+     final storage = _safe(() async => (await bridge.storageStatus()).granted);
+     final notify = _safe(() async {
+       final s = await ref.read(notifyChannelProvider).status();
+@@ -314,7 +316,7 @@ class SystemAccessDriver implements AccessDriver {
+     return AccessReadings(
+       vendor: settings?.vendor,
+       appLabel: settings?.label,
+-      rootRuntime: status.rootRuntime,
++      rootRuntime: ref.read(localRuntimeProvider).status.rootRuntime,
+       mic: await mic,
+       storage: await storage,
+       notifications: await notify,
+@@ -349,6 +351,10 @@ class SystemAccessDriver implements AccessDriver {
+           if (again) return ref.read(phoneProvider.notifier).openAppDetails();
+           return true;
+         case AccessItem.notifications:
++          if (ref.read(localRuntimeProvider).status.rootRuntime &&
++              await ref.read(chatAlertsProvider.notifier).retryFailedNotifications()) {
++            return true;
++          }
+           return ref.read(notifyChannelProvider).openSettings();
+         case AccessItem.battery:
+           return await bridge.requestBatteryExempt() ?? false;
+@@ -392,9 +398,7 @@ class AccessReadingsController extends AsyncNotifier<AccessReadings> {
+ 
+ /// The makers' switches the person went to and said are set: no API reports
+ /// them, so this is the only record (`system_access_visited`).
+-final accessVisitedProvider = NotifierProvider<AccessVisitedController, Set<AccessItem>>(
+-  AccessVisitedController.new,
+-);
++final accessVisitedProvider = NotifierProvider<AccessVisitedController, Set<AccessItem>>(AccessVisitedController.new);
+ 
+ class AccessVisitedController extends Notifier<Set<AccessItem>> {
+   static const prefsKey = 'system_access_visited';
+diff --git a/app/lib/state/bots_state.dart b/app/lib/state/bots_state.dart
+index 2b800d6d..bd6b0122 100644
+--- a/app/lib/state/bots_state.dart
++++ b/app/lib/state/bots_state.dart
+@@ -15,6 +15,7 @@ import '../ui/chat/secret_mask.dart';
+ import 'app_info.dart';
+ import 'connection_state.dart';
+ import 'hosts_state.dart';
++import '../runtime/runtime_state.dart' show localRuntimeProvider;
+ import 'notify_state.dart';
+ 
+ // ── The plugin on the active host ────────────────────────────────────────────
+@@ -534,24 +535,55 @@ class DsBotInbox {
+   int get total => unread.values.fold(0, (a, b) => a + b);
+ }
+ 
++typedef _BotPostKey = ({HostRef host, String conversationId});
++
+ /// Counts notices per conversation while it is not on screen, posts system
+ /// notifications while the app is in the background, and clears both when
+ /// the conversation opens.
+ class DsBotInboxController extends Notifier<DsBotInbox> {
+   StreamSubscription<({DsBotNotice notice, bool caughtUp})>? _sub;
++  HostRef? _inboxHost;
++  final Map<_BotPostKey, DsBotNotice> _failedPosts = {};
++  final Map<_BotPostKey, Object> _postTokens = {};
++  final Map<_BotPostKey, Object> _postInFlight = {};
+ 
+   NotifyChannel get _channel => ref.read(notifyChannelProvider);
+ 
+   @override
+   DsBotInbox build() {
+     final hub = ref.watch(dsBotProvider.notifier);
+-    // A new host starts with an empty inbox: watching it rebuilds this.
+-    ref.watch(dsBotProvider.select((s) => s.host));
++    final host = ref.watch(dsBotProvider.select((s) => s.host));
++    if (_inboxHost != null && _inboxHost != host) {
++      for (final key in _postTokens.keys.toList()) {
++        _invalidateBotPost(key);
++      }
++    }
++    _inboxHost = host;
+     _sub = hub.notices.listen((entry) => _onNotice(entry.notice));
+-    ref.onDispose(() => unawaited(_sub?.cancel()));
++    ref.onDispose(() {
++      unawaited(_sub?.cancel());
++      for (final key in _postTokens.keys.toList()) {
++        unawaited(_channel.cancelGroup(dsBotNotifyGroup(key.host, key.conversationId)));
++      }
++      _failedPosts.clear();
++      _postTokens.clear();
++      _postInFlight.clear();
++    });
+     ref.listen(dsBotViewingProvider, (_, id) {
+       if (id != null) seen(id);
+     });
++    ref.listen(notifyPrefsProvider, (_, prefs) {
++      for (final key in _failedPosts.keys.toList()) {
++        final notice = _failedPosts[key];
++        if (notice != null && !prefs.allows(_alertKind(notice.kind))) _invalidateBotPost(key);
++      }
++      for (final entry in _postTokens.entries.toList()) {
++        final notice = state.latest[entry.key.conversationId];
++        if (notice != null && !prefs.allows(_alertKind(notice.kind))) {
++          _invalidateBotPost(entry.key);
++        }
++      }
++    });
+     return const DsBotInbox();
+   }
+ 
+@@ -569,7 +601,67 @@ class DsBotInboxController extends Notifier<DsBotInbox> {
+     if (foreground) return;
+     final prefs = ref.read(notifyPrefsProvider);
+     if (!prefs.allows(_alertKind(notice.kind))) return;
+-    unawaited(_channel.show(dsBotPost(ref.read(dsBotProvider).host, notice)));
++    unawaited(_postBotNotice(ref.read(dsBotProvider).host, notice));
++  }
++
++  Future<bool> retryFailedNotifications() async {
++    var delivered = false;
++    for (final entry in _failedPosts.entries.toList()) {
++      if (_postInFlight.containsKey(entry.key)) continue;
++      if (!_botNoticeCurrent(entry.key, entry.value)) {
++        _invalidateBotPost(entry.key);
++        continue;
++      }
++      final result = await _postBotNotice(entry.key.host, entry.value);
++      if (!result.delivered && result.reason != 'cancelled') return false;
++      delivered = result.delivered || delivered;
++    }
++    return delivered;
++  }
++
++  bool _botNoticeCurrent(_BotPostKey key, DsBotNotice notice) =>
++      ref.mounted &&
++      _inboxHost == key.host &&
++      state.unreadOf(key.conversationId) > 0 &&
++      identical(state.latest[key.conversationId], notice) &&
++      ref.read(dsBotViewingProvider) != key.conversationId &&
++      ref.read(notifyPrefsProvider).allows(_alertKind(notice.kind));
++
++  Future<NotifyShowResult> _postBotNotice(HostRef host, DsBotNotice notice) async {
++    final key = (host: host, conversationId: notice.conversationId);
++    final prior = _postTokens[key];
++    if (prior != null) unawaited(_channel.cancel(dsBotNotifyGroup(host, notice.conversationId), 'dsbot'));
++    final token = Object();
++    _postTokens[key] = token;
++    _postInFlight[key] = token;
++    bool current() => identical(_postTokens[key], token) && _botNoticeCurrent(key, notice);
++    NotifyShowResult result;
++    try {
++      result = await _channel.show(dsBotPost(host, notice), stillCurrent: current);
++    } catch (_) {
++      result = const NotifyShowResult(delivered: false);
++    } finally {
++      if (identical(_postInFlight[key], token)) _postInFlight.remove(key);
++    }
++    if (!current()) {
++      if (identical(_postTokens[key], token)) _invalidateBotPost(key);
++      return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    }
++    final rootRuntime = ref.read(localRuntimeProvider).status.rootRuntime;
++    if (rootRuntime && !result.delivered && result.reason != 'cancelled') {
++      _failedPosts[key] = notice;
++    } else {
++      _failedPosts.remove(key);
++      _postTokens.remove(key);
++    }
++    return result;
++  }
++
++  void _invalidateBotPost(_BotPostKey key) {
++    _failedPosts.remove(key);
++    _postTokens.remove(key);
++    _postInFlight.remove(key);
++    unawaited(_channel.cancelGroup(dsBotNotifyGroup(key.host, key.conversationId)));
+   }
+ 
+   /// The person opened [id]: no unread, no notification.
+@@ -577,7 +669,7 @@ class DsBotInboxController extends Notifier<DsBotInbox> {
+     if (state.unread.containsKey(id)) {
+       state = DsBotInbox(unread: {...state.unread}..remove(id), latest: state.latest);
+     }
+-    unawaited(_channel.cancelGroup(dsBotNotifyGroup(ref.read(dsBotProvider).host, id)));
++    _invalidateBotPost((host: ref.read(dsBotProvider).host, conversationId: id));
+   }
+ }
+ 
+diff --git a/app/lib/state/notify_state.dart b/app/lib/state/notify_state.dart
+index 550eb49e..6d5f2ac1 100644
+--- a/app/lib/state/notify_state.dart
++++ b/app/lib/state/notify_state.dart
+@@ -20,6 +20,7 @@ import 'hosts_state.dart';
+ import 'phone_turn_end.dart';
+ import 'phone_state.dart' show phoneChannelProvider;
+ import 'sessions_state.dart';
++import '../runtime/runtime_state.dart' show localRuntimeProvider;
+ 
+ export '../notify/chat_alerts.dart';
+ export '../notify/notify_channel.dart';
+@@ -247,6 +248,7 @@ class _PhoneAlertPrompt {
+     required this.tracker,
+     required this.requestScope,
+     required this.channel,
++    required this.notifyChannel,
+   });
+ 
+   final Ref scope;
+@@ -258,9 +260,11 @@ class _PhoneAlertPrompt {
+   final HostAlertTracker tracker;
+   final Object requestScope;
+   final PhoneChannel channel;
++  final NotifyChannel notifyChannel;
+   StreamSubscription<DshConnectionState>? mux;
+   StreamSubscription<PhoneStatus>? status;
+   bool submitted = false;
++  bool fallbackNotificationInFlight = false;
+ 
+   void retire() {
+     unawaited(mux?.cancel());
+@@ -269,6 +273,8 @@ class _PhoneAlertPrompt {
+   }
+ }
+ 
++typedef _PostKey = ({HostRef host, String sessionId, String key});
++
+ /// Watches the on-device engine and the active remote host for alerts, posts
+ /// system notifications or raises the in-app banner (the state: the banner on
+ /// screen, or null), and clears what the person has seen.
+@@ -279,6 +285,10 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+   final Map<HostRef, (HostConnection, HostAlertTracker)> _trackers = {};
+   Object _lifetime = Object();
+   _PhoneAlertPrompt? _phonePrompt;
++  final Map<_PostKey, ChatAlert> _pendingSystemPosts = {};
++  final Set<_PostKey> _forcedSystemPosts = {};
++  final Set<_PostKey> _systemPostInFlight = {};
++  final Set<_PostKey> _invalidatedSystemPosts = {};
+ 
+   /// False while [build] runs (listeners fire immediately, before there is a
+   /// state to read or replace).
+@@ -307,6 +317,10 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+     ref.onDispose(() {
+       _lifetime = Object();
+       _cancelPhonePrompt();
++      for (final key in _pendingSystemPosts.keys) {
++        unawaited(channel.cancel(notifyGroup(key.host, key.sessionId), key.key));
++      }
++      _pendingSystemPosts.clear();
+       unawaited(_actions?.cancel());
+       for (final (_, tracker) in _trackers.values) {
+         unawaited(tracker.dispose());
+@@ -330,19 +344,39 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+     ref.listen(viewedChatProvider, (_, viewed) {
+       if (viewed != null) _seen(viewed);
+     }, fireImmediately: true);
+-    ref.listen(notifyPrefsProvider.select((p) => p.enabled), (was, enabled) {
+-      // Switched off: what is already in the shade goes too.
+-      if (was == true && !enabled) {
++    ref.listen(notifyPrefsProvider, (was, next) {
++      if (was?.enabled == true && !next.enabled) {
++        // Switched off: what is already in the shade goes too.
+         _banner = null;
++        for (final key in _pendingSystemPosts.keys.toList()) {
++          if (!_forcedSystemPosts.contains(key)) _removePendingSystemPost(key);
++        }
+         unawaited(_channel.cancelAll());
++        return;
++      }
++      for (final entry in _pendingSystemPosts.entries.toList()) {
++        if (!next.allows(entry.value.kind) && !_forcedSystemPosts.contains(entry.key)) {
++          _removePendingSystemPost(entry.key);
++        }
+       }
+     });
+     ref.listen(appForegroundProvider, (_, foreground) {
++      if (foreground) {
++        final prompt = _phonePrompt;
++        if (prompt?.fallbackNotificationInFlight == true) {
++          _cancelPhonePrompt();
++          _deliver(prompt!.alert);
++        }
++        if (ref.read(localRuntimeProvider).status.rootRuntime) {
++          _restoreInFlightSystemPostBanners();
++        }
++        _restorePendingSystemPostBanner();
++      }
+       // Leaving the app with a banner up: keep it as a notification.
+       final banner = _banner;
+       if (!foreground && banner != null) {
+         _banner = null;
+-        if (!banner.kind.attention || !banner.host.isLocal) unawaited(_channel.show(postFor(banner)));
++        if (!banner.kind.attention || !banner.host.isLocal) _queueSystemPost(banner);
+       }
+       if (!foreground) {
+         // An approval can already be visible in the chat when the person
+@@ -448,11 +482,20 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+     };
+   }
+ 
++  void _cancelPendingSystemWaits(HostRef host, {bool includeTurnEnds = false}) {
++    for (final entry in _pendingSystemPosts.entries.toList()) {
++      if (entry.key.host == host && (includeTurnEnds || entry.value.eventId != null)) {
++        _removePendingSystemPost(entry.key);
++      }
++    }
++  }
++
+   void _attach(HostRef host, HostConnection? connection) {
+     final current = _trackers[host];
+     if (current != null && identical(current.$1.client, connection?.client)) return;
+     if (current != null) {
+       _cancelPhonePrompt(host: host);
++      _cancelPendingSystemWaits(host, includeTurnEnds: true);
+       _trackers.remove(host);
+       unawaited(current.$2.dispose());
+     }
+@@ -464,8 +507,11 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+       onAlert: _onAlert,
+       onWithdraw: _onWithdraw,
+       onSessionGone: _onSessionGone,
+-      onReannounce: (alert) => _offerPhonePrompt(alert),
+-      onRequestEpochChanged: (host) => _cancelPhonePrompt(host: host),
++      onReannounce: _onReannounce,
++      onRequestEpochChanged: (host) {
++        _cancelPhonePrompt(host: host);
++        _cancelPendingSystemWaits(host);
++      },
+       skipApproval: (sessionId) => ref.exists(chatProvider(sessionId)) && ref.read(chatProvider(sessionId)).autoApprove,
+       announceDelay: timing.announce,
+       reconcileDelay: timing.reconcile,
+@@ -474,6 +520,19 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+     tracker.start();
+   }
+ 
++  void _onReannounce(ChatAlert alert) {
++    if (_offerPhonePrompt(alert)) return;
++    final key = _postKey(alert);
++    if (!_pendingSystemPosts.containsKey(key)) return;
++    final force = _forcedSystemPosts.contains(key);
++    if (!_notificationPostRelevant(alert, force: force)) {
++      _removePendingSystemPost(key);
++      return;
++    }
++    _pendingSystemPosts[key] = alert;
++    if (ref.read(appForegroundProvider)) _banner = alert;
++  }
++
+   void _onAlert(ChatAlert alert, {bool ownerWaited = false}) {
+     final scope = ref;
+     final lifetime = _lifetime;
+@@ -507,6 +566,27 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+     );
+   }
+ 
++  /// Retries Root notification posts that failed while waiting for Root.
++  Future<bool> retryFailedNotifications() async {
++    var delivered = false;
++    for (final entry in _pendingSystemPosts.entries.toList()) {
++      if (_systemPostInFlight.contains(entry.key)) {
++        return false;
++      }
++      if (!_notificationPostRelevant(entry.value, force: _forcedSystemPosts.contains(entry.key))) {
++        _removePendingSystemPost(entry.key);
++        continue;
++      }
++      final result = await _postSystem(entry.value);
++      if (!result.delivered && result.reason != 'cancelled') {
++        return false;
++      }
++      delivered = result.delivered || delivered;
++    }
++    final botDelivered = await ref.read(dsBotInboxProvider.notifier).retryFailedNotifications();
++    return delivered || botDelivered;
++  }
++
+   bool _phoneCurrent(_PhoneAlertPrompt prompt) =>
+       prompt.scope.mounted &&
+       identical(_lifetime, prompt.lifetime) &&
+@@ -525,6 +605,9 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+       return;
+     }
+     _phonePrompt = null;
++    if (prompt.fallbackNotificationInFlight) {
++      unawaited(prompt.notifyChannel.cancel(notifyGroup(prompt.alert.host, prompt.alert.sessionId), prompt.alert.key));
++    }
+     prompt.retire();
+   }
+ 
+@@ -551,6 +634,7 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+       tracker: attached.$2,
+       requestScope: requestScope,
+       channel: ref.read(phoneChannelProvider),
++      notifyChannel: ref.read(notifyChannelProvider),
+     );
+     _phonePrompt = prompt;
+     prompt.mux = prompt.client.mux.states.listen((_) {
+@@ -571,23 +655,30 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+     // A phone operation waiting on a person remains accessible even when
+     // ordinary chat notifications are off. This last fallback only opens the
+     // exact conversation; it never offers a truncated approval action.
+-    await prompt.scope
+-        .read(notifyChannelProvider)
+-        .tryShow(
+-          NotifyPost(
+-            group: notifyGroup(prompt.alert.host, prompt.alert.sessionId),
+-            key: prompt.alert.key,
+-            attention: true,
+-            title: AppInfo.name,
+-            text: prompt.alert.text,
+-            publicText: prompt.alert.kind.publicText,
+-            sessionId: prompt.alert.sessionId,
+-            host: prompt.alert.host,
+-            kind: prompt.alert.kind.name,
+-            eventId: prompt.alert.eventId,
+-          ),
+-          stillCurrent: () => _phoneCurrent(prompt) && !prompt.scope.read(appForegroundProvider),
+-        );
++    final rootRuntime = prompt.scope.read(localRuntimeProvider).status.rootRuntime;
++    prompt.fallbackNotificationInFlight = true;
++    final bool delivered;
++    try {
++      delivered = await prompt.notifyChannel.tryShow(
++        NotifyPost(
++          group: notifyGroup(prompt.alert.host, prompt.alert.sessionId),
++          key: prompt.alert.key,
++          attention: true,
++          title: AppInfo.name,
++          text: prompt.alert.text,
++          publicText: prompt.alert.kind.publicText,
++          sessionId: prompt.alert.sessionId,
++          host: prompt.alert.host,
++          kind: prompt.alert.kind.name,
++          eventId: prompt.alert.eventId,
++        ),
++        stillCurrent: () => _phoneCurrent(prompt) && !prompt.scope.read(appForegroundProvider),
++        rootRuntime: rootRuntime,
++      );
++    } finally {
++      prompt.fallbackNotificationInFlight = false;
++    }
++    if (!delivered && rootRuntime && _phoneCurrent(prompt)) _retainFailedSystemPost(prompt.alert, force: true);
+   }
+ 
+   Future<void> _runPhonePrompt(_PhoneAlertPrompt prompt) async {
+@@ -687,15 +778,149 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+       case AlertDelivery.banner:
+         _banner = alert;
+       case AlertDelivery.system:
+-        unawaited(_channel.show(postFor(alert)));
++        _queueSystemPost(alert);
++    }
++  }
++
++  _PostKey _postKey(ChatAlert alert) => (host: alert.host, sessionId: alert.sessionId, key: alert.key);
++
++  bool _notificationPostRelevant(ChatAlert alert, {bool force = false}) {
++    if (!ref.mounted || (!force && !ref.read(notifyPrefsProvider).allows(alert.kind))) {
++      return false;
++    }
++    final tracker = _trackers[alert.host]?.$2;
++    if (tracker == null) return false;
++    if (ref.read(dsBotSessionFilterProvider)(alert.host, alert.sessionId)) {
++      return false;
++    }
++    final viewed = ref.read(viewedChatProvider);
++    if (viewed != null && viewed.host == alert.host && viewed.sessionId == alert.sessionId) {
++      return false;
++    }
++    if (alert.eventId == null) {
++      return true;
++    }
++    return tracker.requestScope(alert.eventId!) != null;
++  }
++
++  bool _pendingSystemPostCurrent(_PostKey key, ChatAlert alert) =>
++      ref.mounted &&
++      !_invalidatedSystemPosts.contains(key) &&
++      identical(_pendingSystemPosts[key], alert) &&
++      _notificationPostRelevant(alert, force: _forcedSystemPosts.contains(key));
++
++  void _queueSystemPost(ChatAlert alert) {
++    final key = _postKey(alert);
++    if (!_notificationPostRelevant(alert)) {
++      return;
++    }
++    final previous = _pendingSystemPosts[key];
++    if (identical(previous, alert)) {
++      return;
++    }
++    _pendingSystemPosts[key] = alert;
++    if (previous != null) {
++      unawaited(_channel.cancel(notifyGroup(key.host, key.sessionId), key.key));
++      if (_systemPostInFlight.contains(key)) {
++        return;
++      }
++    }
++    unawaited(_postSystem(alert));
++  }
++
++  void _retainFailedSystemPost(ChatAlert alert, {bool force = false}) {
++    if (!_notificationPostRelevant(alert, force: force)) return;
++    final key = _postKey(alert);
++    _pendingSystemPosts[key] = alert;
++    if (force) _forcedSystemPosts.add(key);
++  }
++
++  Future<NotifyShowResult> _postSystem(ChatAlert alert) async {
++    final key = _postKey(alert);
++    if (!_pendingSystemPosts.containsKey(key)) _pendingSystemPosts[key] = alert;
++    if (_systemPostInFlight.contains(key)) {
++      return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    }
++    bool current() => _pendingSystemPostCurrent(key, alert);
++    if (!current()) {
++      if (identical(_pendingSystemPosts[key], alert)) {
++        _pendingSystemPosts.remove(key);
++        _forcedSystemPosts.remove(key);
++      }
++      return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    }
++    _systemPostInFlight.add(key);
++    NotifyShowResult result;
++    try {
++      result = await _channel.show(postFor(alert), stillCurrent: current);
++    } catch (_) {
++      result = const NotifyShowResult(delivered: false);
++    } finally {
++      _systemPostInFlight.remove(key);
++    }
++    if (!current()) {
++      final invalidated = _invalidatedSystemPosts.remove(key);
++      final latest = _pendingSystemPosts[key];
++      if (latest != null && (!identical(latest, alert) || invalidated)) {
++        if (ref.read(appForegroundProvider)) {
++          _banner = latest;
++        } else {
++          unawaited(_postSystem(latest));
++        }
++      }
++      return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    }
++    final rootRuntime = ref.read(localRuntimeProvider).status.rootRuntime;
++    if (result.delivered || result.reason == 'cancelled' || !rootRuntime) {
++      _pendingSystemPosts.remove(key);
++      _forcedSystemPosts.remove(key);
++    } else if (ref.read(appForegroundProvider)) {
++      _banner = alert;
++    }
++    final latest = _pendingSystemPosts[key];
++    if (latest != null && !identical(latest, alert)) {
++      unawaited(_postSystem(latest));
++    }
++    return result;
++  }
++
++  void _restoreInFlightSystemPostBanners() {
++    for (final entry in _pendingSystemPosts.entries.toList().reversed) {
++      if (!_systemPostInFlight.contains(entry.key) || !_pendingSystemPostCurrent(entry.key, entry.value)) {
++        continue;
++      }
++      _banner = entry.value;
++      _removePendingSystemPost(entry.key);
++    }
++  }
++
++  void _restorePendingSystemPostBanner() {
++    for (final entry in _pendingSystemPosts.entries.toList().reversed) {
++      if (_systemPostInFlight.contains(entry.key) || !_pendingSystemPostCurrent(entry.key, entry.value)) {
++        continue;
++      }
++      _banner = entry.value;
++      return;
++    }
++  }
++
++  void _removePendingSystemPost(_PostKey key, {bool cancelIfMissing = false}) {
++    final removed = _pendingSystemPosts.remove(key);
++    _forcedSystemPosts.remove(key);
++    if (_systemPostInFlight.contains(key)) _invalidatedSystemPosts.add(key);
++    if (removed != null || cancelIfMissing) {
++      unawaited(_channel.cancel(notifyGroup(key.host, key.sessionId), key.key));
+     }
+   }
+ 
+   void _onWithdraw(HostRef host, String sessionId, String key) {
+     _cancelPhonePrompt(host: host, eventId: key);
+-    unawaited(_channel.cancel(notifyGroup(host, sessionId), key));
++    final postKey = (host: host, sessionId: sessionId, key: key);
++    _removePendingSystemPost(postKey, cancelIfMissing: true);
+     final banner = _banner;
+-    if (banner != null && banner.host == host && banner.sessionId == sessionId && banner.key == key) _banner = null;
++    if (banner != null && banner.host == host && banner.sessionId == sessionId && banner.key == key) {
++      _banner = null;
++    }
+   }
+ 
+   void _onSessionGone(HostRef host, String sessionId) {
+@@ -704,9 +929,14 @@ class ChatAlertsController extends Notifier<ChatAlert?> {
+   }
+ 
+   void _clearSessionNotifications(HostRef host, String sessionId) {
++    for (final key in _pendingSystemPosts.keys.toList()) {
++      if (key.host == host && key.sessionId == sessionId) _removePendingSystemPost(key);
++    }
+     unawaited(_channel.cancelGroup(notifyGroup(host, sessionId)));
+     final banner = _banner;
+-    if (banner != null && banner.host == host && banner.sessionId == sessionId) _banner = null;
++    if (banner != null && banner.host == host && banner.sessionId == sessionId) {
++      _banner = null;
++    }
+   }
+ 
+   /// The person is looking at [chat]: its notifications and banner are moot.
+diff --git a/app/lib/ui/engine/engine_status.dart b/app/lib/ui/engine/engine_status.dart
+index 556de348..00bbd263 100644
+--- a/app/lib/ui/engine/engine_status.dart
++++ b/app/lib/ui/engine/engine_status.dart
+@@ -67,6 +67,7 @@ String? humanizeRuntimeError(String? raw) {
+   for (final prefix in const ['install failed: ', 'start failed: ']) {
+     if (text.startsWith(prefix)) text = text.substring(prefix.length);
+   }
++  if (text == 'root unavailable') return appL10n.a11yRestoreNeedsGrant;
+   // l10n:keep native engine error prefix
+   if (text.startsWith('存储空间不足')) {
+     if (!AppLocale.isEnglish) return text;
+diff --git a/app/lib/ui/onboarding/runtime_choice.dart b/app/lib/ui/onboarding/runtime_choice.dart
+index 65ab827d..2f3a1516 100644
+--- a/app/lib/ui/onboarding/runtime_choice.dart
++++ b/app/lib/ui/onboarding/runtime_choice.dart
+@@ -34,11 +34,18 @@ enum RuntimeOption { local, remote }
+ /// ```
+ ///
+ /// The figures come from the device and the bundled manifest
+-/// ([localFootprintProvider]). The suggested card starts chosen until the
+-/// person picks one.
++/// ([localFootprintProvider]). Root builds default to this phone; otherwise
++/// the resource recommendation starts selected until the person picks one.
+ class RuntimeChoiceView extends ConsumerStatefulWidget {
+-  const RuntimeChoiceView({super.key, required this.onLocal, required this.onRemote, this.leading});
++  const RuntimeChoiceView({
++    super.key,
++    required this.onLocal,
++    required this.onRemote,
++    this.leading,
++    this.rootRuntime = false,
++  });
+ 
++  final bool rootRuntime;
+   final VoidCallback onLocal;
+   final VoidCallback onRemote;
+ 
+@@ -57,7 +64,12 @@ class _RuntimeChoiceViewState extends ConsumerState<RuntimeChoiceView> {
+     final l10n = context.l10n;
+     final footprint = ref.watch(localFootprintProvider).value;
+     final light = ref.watch(performanceDefaultsProvider).recommendRemote;
+-    final suggested = light || footprint?.suggestRemote == true ? RuntimeOption.remote : RuntimeOption.local;
++    final recommendsRemote = light || footprint?.suggestRemote == true;
++    final suggested = widget.rootRuntime
++        ? RuntimeOption.local
++        : recommendsRemote
++        ? RuntimeOption.remote
++        : RuntimeOption.local;
+     final selected = _picked ?? suggested;
+     final colors = DshColors.of(context);
+ 
+@@ -97,7 +109,7 @@ class _RuntimeChoiceViewState extends ConsumerState<RuntimeChoiceView> {
+           icon: AppIcons.computer,
+           title: l10n.commonRemoteHost,
+           detail: light ? l10n.performanceRemoteHint : l10n.localEnvRemoteDetail,
+-          recommended: suggested == RuntimeOption.remote,
++          recommended: recommendsRemote,
+           selected: selected == RuntimeOption.remote,
+           onTap: () => setState(() => _picked = RuntimeOption.remote),
+         ),
+diff --git a/app/lib/ui/onboarding/runtime_setup_page.dart b/app/lib/ui/onboarding/runtime_setup_page.dart
+index 2a776ce5..902cc4e0 100644
+--- a/app/lib/ui/onboarding/runtime_setup_page.dart
++++ b/app/lib/ui/onboarding/runtime_setup_page.dart
+@@ -76,6 +76,7 @@ class _RuntimeSetupPageState extends ConsumerState<RuntimeSetupPage> {
+   bool _finishing = false;
+   Timer? _finishTimer;
+   bool _notifyPrimed = false;
++  bool _initialStatusHandled = false;
+ 
+   /// The person picked 「本机」 (or nothing was asked): leaves the choice.
+   bool _installRequested = false;
+@@ -86,12 +87,26 @@ class _RuntimeSetupPageState extends ConsumerState<RuntimeSetupPage> {
+   @override
+   void initState() {
+     super.initState();
+-    final status = ref.read(localRuntimeProvider).status;
+-    _upgrade = status.phase == RuntimePhase.notInstalled && status.installedVersion != null;
++  }
++
++  void _handleInitialStatus() {
++    if (_initialStatusHandled) {
++      return;
++    }
++    final initial = ref.read(localRuntimeProvider);
++    if (!initial.loaded) {
++      return;
++    }
++    _initialStatusHandled = true;
++    _upgrade = initial.status.phase == RuntimePhase.notInstalled && initial.status.installedVersion != null;
+     WidgetsBinding.instance.addPostFrameCallback((_) {
+-      if (!mounted) return;
+-      final phase = ref.read(localRuntimeProvider).status.phase;
+-      if (phase == RuntimePhase.notInstalled && !_asks) _install();
++      if (!mounted) {
++        return;
++      }
++      final current = ref.read(localRuntimeProvider);
++      if (current.loaded && current.status.phase == RuntimePhase.notInstalled && !_asks) {
++        _install();
++      }
+     });
+   }
+ 
+@@ -125,9 +140,8 @@ class _RuntimeSetupPageState extends ConsumerState<RuntimeSetupPage> {
+ 
+   void _primeNotifications(RuntimeProgressEvent? progress) {
+     if (progress == null || _notifyPrimed) return;
+-    // Reading the status creates the notification channels, which is what
+-    // raises Android 13's permission prompt: let it come while this page
+-    // waits rather than over the connect step.
++    // The ordinary build creates channels from this status read, so its Android
++    // 13 prompt still arrives while this page waits rather than over connect.
+     _notifyPrimed = true;
+     unawaited(ref.read(notifyChannelProvider).status());
+   }
+@@ -149,9 +163,15 @@ class _RuntimeSetupPageState extends ConsumerState<RuntimeSetupPage> {
+ 
+   @override
+   Widget build(BuildContext context) {
++    ref.listen(localRuntimeProvider.select((s) => s.loaded), (_, loaded) {
++      if (loaded) {
++        _handleInitialStatus();
++      }
++    });
+     ref.listen(localRuntimeProvider.select((s) => s.progress), (_, next) => _primeNotifications(next));
+     final state = ref.watch(localRuntimeProvider);
+-    final view = _viewFor(state, launchFailed: ref.watch(runtimeInstallProvider));
++    if (state.loaded) _handleInitialStatus();
++    final view = state.loaded ? _viewFor(state, launchFailed: ref.watch(runtimeInstallProvider)) : _SetupView.waiting;
+     if (view == _SetupView.done) {
+       WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleFinish());
+     }
+@@ -161,6 +181,7 @@ class _RuntimeSetupPageState extends ConsumerState<RuntimeSetupPage> {
+           ? RuntimeChoiceView(
+               key: const ValueKey('choose'),
+               leading: widget.leading,
++              rootRuntime: state.status.rootRuntime,
+               onLocal: widget.onLocal ?? () => _install(),
+               onRemote: widget.onRemote!,
+             )
+@@ -197,9 +218,7 @@ class _RuntimeSetupPageState extends ConsumerState<RuntimeSetupPage> {
+       _SetupView.failed when state.status.keepFailed => l10n.shellRuntimeRestoreFailed,
+       _SetupView.failed => humanizeRuntimeError(state.status.error) ?? l10n.shellRuntimeExtractFailed,
+     };
+-    final meta = view == _SetupView.installing
+-        ? installMetaLine(l10n, progress, ref.watch(installEtaProvider))
+-        : null;
++    final meta = view == _SetupView.installing ? installMetaLine(l10n, progress, ref.watch(installEtaProvider)) : null;
+     // Set up and waiting: when a notification can say it's done, say so.
+     final notifies =
+         widget.waiting &&
+diff --git a/app/lib/ui/shell/root_gate.dart b/app/lib/ui/shell/root_gate.dart
+index e1d4c46f..2af9434b 100644
+--- a/app/lib/ui/shell/root_gate.dart
++++ b/app/lib/ui/shell/root_gate.dart
+@@ -150,8 +150,8 @@ class _RootGateState extends ConsumerState<RootGate> {
+     // Time left is estimated from the first progress report on.
+     ref.read(installEtaProvider);
+     unawaited(ref.read(runtimeInstallProvider.notifier).install());
+-    // Android 13 asks about notifications once the channels exist: now, as the
+-    // unpack (and its notification) starts, not over a later step.
++    // In the ordinary build Android 13 asks once the channels exist; Root's
++    // passive status read does not create them.
+     unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
+   }
+ 
+@@ -224,8 +224,8 @@ class _RootGateState extends ConsumerState<RootGate> {
+     if (!mounted || ref.read(activeHostProvider).isLocal) return;
+     if (_beside) _leaveBeside();
+     await ref.read(onboardingPrefsProvider.notifier).setLocalDeclined(true);
+-    // What installing does on the other path: Android 13 asks about
+-    // notifications once the channels exist, before the first reply lands.
++    // The ordinary build creates its first channels before the first reply;
++    // Root's passive status read leaves that decision to an active post.
+     unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
+     _autoStartDone = true;
+     _goTo(null);
+diff --git a/app/test/bots/bots_state_test.dart b/app/test/bots/bots_state_test.dart
+index 6d42f5d1..53b6a5a0 100644
+--- a/app/test/bots/bots_state_test.dart
++++ b/app/test/bots/bots_state_test.dart
+@@ -2,8 +2,11 @@
+ // unread counts and notifications, the chat and group chat controllers, and
+ // the small pure helpers the pages lean on.
+ 
++import 'dart:async';
+ import 'dart:convert';
+ 
++import 'package:dsh_app/runtime/runtime_bridge.dart';
++import 'package:dsh_app/runtime/runtime_state.dart';
+ import 'package:dsh_app/state/bots_state.dart';
+ import 'package:dsh_app/state/connection_state.dart';
+ import 'package:dsh_app/state/hosts_state.dart';
+@@ -20,12 +23,29 @@ import 'package:shared_preferences/shared_preferences.dart';
+ import '../chat/support/harness.dart' show fakeConnection;
+ import 'support.dart';
+ 
++class _RootRuntime extends LocalRuntimeController {
++  @override
++  LocalRuntimeState build() => LocalRuntimeState(
++    loaded: true,
++    status: RuntimeStatus(phase: RuntimePhase.installed, rootRuntime: true),
++  );
++}
++
+ void main() {
+   TestWidgetsFlutterBinding.ensureInitialized();
+   setUp(() => SharedPreferences.setMockInitialValues({}));
+ 
+-  Future<ProviderContainer> start(FakeDsBotTransport transport, {NotifyChannel? notify}) async {
+-    final container = dsBotContainer(transport, notify: notify);
++  Future<ProviderContainer> start(
++    FakeDsBotTransport transport, {
++    NotifyChannel? notify,
++    bool rootRuntime = false,
++  }) async {
++    final container = ProviderContainer(
++      overrides: [
++        ...dsBotOverrides(transport, notify: notify),
++        if (rootRuntime) localRuntimeProvider.overrideWith(_RootRuntime.new),
++      ],
++    );
+     addTearDown(container.dispose);
+     container.listen(dsBotProvider, (_, _) {});
+     container.listen(dsBotInboxProvider, (_, _) {});
+@@ -125,7 +145,7 @@ void main() {
+     test('in the background a notice becomes a notification and an unread count', () async {
+       final transport = FakeDsBotTransport();
+       final notify = RecordingNotifyChannel();
+-      final container = await start(transport, notify: notify);
++      final container = await start(transport, notify: notify, rootRuntime: true);
+       container.read(appForegroundProvider.notifier).set(false);
+ 
+       transport.emit('notice', notice(1, roomId: 'r1'));
+@@ -146,7 +166,7 @@ void main() {
+     test('in the app only the unread count moves; the conversation on screen stays read', () async {
+       final transport = FakeDsBotTransport();
+       final notify = RecordingNotifyChannel();
+-      final container = await start(transport, notify: notify);
++      final container = await start(transport, notify: notify, rootRuntime: true);
+       container.read(dsBotViewingProvider.notifier).set('b2');
+       transport.emit('notice', notice(1));
+       transport.emit('notice', notice(2, roomId: 'r1'));
+@@ -165,7 +185,7 @@ void main() {
+     test('the notification switches decide, by kind', () async {
+       final transport = FakeDsBotTransport();
+       final notify = RecordingNotifyChannel();
+-      final container = await start(transport, notify: notify);
++      final container = await start(transport, notify: notify, rootRuntime: true);
+       container.read(appForegroundProvider.notifier).set(false);
+       await container.read(notifyPrefsProvider.notifier).setDone(false);
+       transport.emit('notice', notice(1));
+@@ -174,6 +194,45 @@ void main() {
+       expect(notify.shown.map((p) => p.text), ['Writer 等你批准：bash']);
+     });
+ 
++    test('a Root denial retains the unread notice for explicit retry', () async {
++      final transport = FakeDsBotTransport();
++      final notify = RecordingNotifyChannel()
++        ..showReply = (_) async => const NotifyShowResult(delivered: false, reason: 'denied');
++      final container = await start(transport, notify: notify, rootRuntime: true);
++      container.read(appForegroundProvider.notifier).set(false);
++      transport.emit('notice', notice(1, kind: 'question'));
++      await settle();
++      expect(container.read(dsBotInboxProvider).unreadOf('b2'), 1);
++      expect(container.read(dsBotInboxProvider).latest['b2']?.seq, 1);
++      expect(notify.shown, hasLength(1));
++
++      notify.showReply = null;
++      expect(await container.read(dsBotInboxProvider.notifier).retryFailedNotifications(), isTrue);
++      expect(notify.shown, hasLength(2));
++      expect(notify.shown.last.key, 'dsbot');
++      expect(notify.shown.last.sessionId, 'b2');
++      expect(await container.read(dsBotInboxProvider.notifier).retryFailedNotifications(), isFalse);
++    });
++
++    test('seen while the Root post waits prevents a late repost', () async {
++      final pending = Completer<NotifyShowResult>();
++      final transport = FakeDsBotTransport();
++      final notify = RecordingNotifyChannel()..showReply = (_) => pending.future;
++      final container = await start(transport, notify: notify, rootRuntime: true);
++      container.read(appForegroundProvider.notifier).set(false);
++      transport.emit('notice', notice(1, kind: 'question'));
++      await settle();
++      expect(notify.shown, hasLength(1));
++      container.read(dsBotViewingProvider.notifier).set('b2');
++      await settle();
++      pending.complete(const NotifyShowResult(delivered: false, reason: 'denied'));
++      await settle();
++      notify.showReply = null;
++      expect(await container.read(dsBotInboxProvider.notifier).retryFailedNotifications(), isFalse);
++      expect(container.read(dsBotInboxProvider).unreadOf('b2'), 0);
++      expect(notify.shown, hasLength(1));
++    });
++
+     test('after a reconnect, notices since the last one read are caught up', () async {
+       SharedPreferences.setMockInitialValues({'dsbot_cursor_${HostRef.local.encode()}': '{"boot":"boot-1","seq":3}'});
+       final transport = FakeDsBotTransport()..helloOnFeed = false;
+diff --git a/app/test/bots/support.dart b/app/test/bots/support.dart
+index b0849396..a5ceb2d2 100644
+--- a/app/test/bots/support.dart
++++ b/app/test/bots/support.dart
+@@ -112,9 +112,16 @@ class FakeDsBotTransport implements DsBotTransport {
+ class RecordingNotifyChannel extends NotifyChannel {
+   final List<NotifyPost> shown = [];
+   final List<String> cancelledGroups = [];
++  Future<NotifyShowResult> Function(NotifyPost post)? showReply;
+ 
+   @override
+-  Future<void> show(NotifyPost post) async => shown.add(post);
++  Future<NotifyShowResult> show(NotifyPost post, {bool Function()? stillCurrent}) async {
++    if (stillCurrent?.call() == false) return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    shown.add(post);
++    final reply = showReply;
++    if (reply != null) return reply(post);
++    return const NotifyShowResult.success();
++  }
+ 
+   @override
+   Future<void> cancelGroup(String group) async => cancelledGroups.add(group);
+diff --git a/app/test/chat/auto_approve_test.dart b/app/test/chat/auto_approve_test.dart
+index f23b01b9..c594c03e 100644
+--- a/app/test/chat/auto_approve_test.dart
++++ b/app/test/chat/auto_approve_test.dart
+@@ -6,6 +6,8 @@ import 'package:dsh_client/dsh_client.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ 
++import '../notify/support.dart' show notificationRuntimeOverride;
++
+ /// A client whose session stream and approval answers are scripted.
+ class ScriptedClient extends DshClient {
+   ScriptedClient() : super(DshConnection(Uri.parse('http://127.0.0.1:9')));
+@@ -55,6 +57,7 @@ void main() {
+     client = ScriptedClient();
+     container = ProviderContainer(
+       overrides: [
++        notificationRuntimeOverride(),
+         activeConnectionProvider.overrideWithValue(
+           AsyncData<HostConnection?>(HostConnection(client: client, label: '本机', isLocal: true)),
+         ),
+@@ -156,10 +159,19 @@ void main() {
+   });
+ 
+   test('a failed auto answer puts the card back with an error', () async {
++    final cardReturned = Completer<void>();
++    final subscription = container.listen(chatProvider('s'), (_, next) {
++      if (next.error == '自动允许失败' &&
++          next.approvals.any((approval) => approval.eventId == 'e') &&
++          !next.autoAnswered.contains('e')) {
++        cardReturned.complete();
++      }
++    });
+     client.failing.add('e');
+     chat.setAutoApprove(true);
+     client.events.add(ApprovalRequestedEvent(request('e')));
+-    await settle();
++    await cardReturned.future;
++    subscription.close();
+     expect(client.answered, isEmpty);
+     expect(state().autoAnswered, isEmpty);
+     expect(state().approvals.single.eventId, 'e');
+diff --git a/app/test/notify/chat_alerts_test.dart b/app/test/notify/chat_alerts_test.dart
+index c9393dfc..f3b09af8 100644
+--- a/app/test/notify/chat_alerts_test.dart
++++ b/app/test/notify/chat_alerts_test.dart
+@@ -17,14 +17,14 @@ class _Recorder {
+ void main() {
+   late FakeAlertSource source;
+   late _Recorder out;
+-  late HostAlertTracker tracker;
++  HostAlertTracker? tracker;
+ 
+   HostAlertTracker start({
+     Duration announce = Duration.zero,
+     Duration reconcile = const Duration(milliseconds: 30),
+     bool Function(String)? skipApproval,
+   }) {
+-    tracker = HostAlertTracker(
++    final next = HostAlertTracker(
+       host: HostRef.local,
+       source: source,
+       onAlert: out.alerts.add,
+@@ -34,10 +34,12 @@ void main() {
+       announceDelay: announce,
+       reconcileDelay: reconcile,
+     )..start();
+-    return tracker;
++    tracker = next;
++    return next;
+   }
+ 
+   setUp(() {
++    tracker = null;
+     source = FakeAlertSource()
+       ..sessions = [
+         session('s1', title: '修复登录按钮'),
+@@ -47,7 +49,10 @@ void main() {
+     out = _Recorder();
+   });
+ 
+-  tearDown(() => tracker.dispose());
++  tearDown(() async {
++    await tracker?.dispose();
++    tracker = null;
++  });
+ 
+   group('requests', () {
+     test('an approval alerts once, with the card verb and reason', () async {
+diff --git a/app/test/notify/notify_action_test.dart b/app/test/notify/notify_action_test.dart
+index 27743bc7..5581bac9 100644
+--- a/app/test/notify/notify_action_test.dart
++++ b/app/test/notify/notify_action_test.dart
+@@ -101,6 +101,7 @@ void main() {
+         alertTimingProvider.overrideWithValue((announce: Duration.zero, reconcile: const Duration(milliseconds: 30))),
+         localConnectionProvider.overrideWith(() => _Local(localConnection)),
+         activeConnectionProvider.overrideWithValue(AsyncData(remoteConnection)),
++        notificationRuntimeOverride(),
+       ],
+     );
+     container.listen(chatAlertsProvider, (_, _) {});
+diff --git a/app/test/notify/notify_state_test.dart b/app/test/notify/notify_state_test.dart
+index 5944c773..7681f003 100644
+--- a/app/test/notify/notify_state_test.dart
++++ b/app/test/notify/notify_state_test.dart
+@@ -131,6 +131,7 @@ void main() {
+           alertTimingProvider.overrideWithValue((announce: Duration.zero, reconcile: const Duration(milliseconds: 30))),
+           localConnectionProvider.overrideWith(() => _Local(localConn)),
+           activeConnectionProvider.overrideWithValue(AsyncData(active ?? localConn)),
++          notificationRuntimeOverride(),
+         ],
+       );
+       addTearDown(container.dispose);
+diff --git a/app/test/notify/pet_answer_generation_test.dart b/app/test/notify/pet_answer_generation_test.dart
+index 354d783c..d4ff1116 100644
+--- a/app/test/notify/pet_answer_generation_test.dart
++++ b/app/test/notify/pet_answer_generation_test.dart
+@@ -100,6 +100,7 @@ void main() {
+         activeConnectionProvider.overrideWithValue(
+           AsyncData(HostConnection(client: client, label: 'Lab', isLocal: false, kind: HostKind.ssh, hostId: 'lab')),
+         ),
++        notificationRuntimeOverride(),
+       ],
+     );
+     container.listen(chatAlertsProvider, (_, _) {});
+diff --git a/app/test/notify/support.dart b/app/test/notify/support.dart
+index 5c1f698b..69c3db70 100644
+--- a/app/test/notify/support.dart
++++ b/app/test/notify/support.dart
+@@ -2,10 +2,13 @@
+ 
+ import 'dart:async';
+ 
++import 'package:dsh_app/runtime/runtime_bridge.dart';
++import 'package:dsh_app/runtime/runtime_state.dart';
+ import 'package:dsh_app/state/connection_state.dart';
+ import 'package:dsh_app/state/hosts_state.dart';
+ import 'package:dsh_app/state/notify_state.dart';
+ import 'package:dsh_client/dsh_client.dart';
++import 'package:flutter_riverpod/misc.dart' show Override;
+ 
+ /// Lets queued microtasks and zero-length timers run.
+ Future<void> settle() async {
+@@ -87,10 +90,12 @@ class FakeAlertSource implements AlertSource {
+ 
+ /// Records what would reach the native side.
+ class FakeNotifyChannel extends NotifyChannel {
+-  FakeNotifyChannel({this.system = const NotifySystemStatus()});
++  FakeNotifyChannel({this.system = const NotifySystemStatus(), this.showReply});
+ 
+   NotifySystemStatus system;
++  Future<NotifyShowResult> Function(NotifyPost post)? showReply;
+   final List<NotifyPost> shown = [];
++  final List<NotifyPost> posted = [];
+   final List<(String, String)> cancelled = [];
+   final List<String> cancelledGroups = [];
+   int cancelledAll = 0;
+@@ -103,14 +108,27 @@ class FakeNotifyChannel extends NotifyChannel {
+   Future<NotifySystemStatus> status() async => system;
+ 
+   @override
+-  Future<void> show(NotifyPost post) async => shown.add(post);
++  Future<NotifyShowResult> show(NotifyPost post, {bool Function()? stillCurrent}) async {
++    if (stillCurrent?.call() == false) return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    shown.add(post);
++    final reply = showReply;
++    final result = reply == null ? const NotifyShowResult.success() : await reply(post);
++    if (stillCurrent?.call() == false) {
++      return const NotifyShowResult(delivered: false, reason: 'cancelled');
++    }
++    if (result.delivered) posted.add(post);
++    return result;
++  }
+ 
+   @override
+-  Future<bool> tryShow(NotifyPost post, {bool Function()? stillCurrent}) async {
++  Future<bool> tryShow(NotifyPost post, {bool Function()? stillCurrent, bool rootRuntime = false}) async {
+     if (stillCurrent?.call() == false) return false;
++    if (rootRuntime) {
++      return (await show(post, stillCurrent: stillCurrent)).delivered;
++    }
+     if (!system.native || !system.enabled || !(post.attention ? system.attention : system.done)) return false;
+-    await show(post);
+-    return true;
++    final result = await show(post, stillCurrent: stillCurrent);
++    return result.delivered;
+   }
+ 
+   @override
+@@ -139,6 +157,14 @@ class FakeNotifyChannel extends NotifyChannel {
+       actionResults.add((action, result));
+ }
+ 
++class _NotificationRuntime extends LocalRuntimeController {
++  @override
++  LocalRuntimeState build() =>
++      const LocalRuntimeState(loaded: true, status: RuntimeStatus(phase: RuntimePhase.installed));
++}
++
++Override notificationRuntimeOverride() => localRuntimeProvider.overrideWith(_NotificationRuntime.new);
++
+ /// A connection object that is never used: [FakeAlertSource] stands in.
+ HostConnection fakeHostConnection({bool local = true, HostKind kind = HostKind.local, String? hostId}) =>
+     HostConnection(
+diff --git a/app/test/onboarding/parallel_setup_support.dart b/app/test/onboarding/parallel_setup_support.dart
+index 65e79148..40a933b9 100644
+--- a/app/test/onboarding/parallel_setup_support.dart
++++ b/app/test/onboarding/parallel_setup_support.dart
+@@ -9,6 +9,7 @@ import 'dart:convert';
+ import 'package:dsh_app/remote/secret_store.dart';
+ import 'package:dsh_app/runtime/runtime_bridge.dart';
+ import 'package:dsh_app/runtime/runtime_state.dart';
++import 'package:dsh_app/runtime/local_footprint.dart';
+ import 'package:dsh_app/state/account_state.dart';
+ import 'package:dsh_app/state/connection_state.dart';
+ import 'package:dsh_app/state/hosts_state.dart';
+@@ -55,10 +56,14 @@ class UnpackingRuntime extends RecordingLocalRuntime {
+   UnpackingRuntime(super.initial);
+ 
+   Completer<void>? _unpack;
++  Completer<void>? installGate;
+ 
+   @override
+   Future<void> install() {
+     calls.add('install');
++    if (installGate case final gate?) {
++      return gate.future;
++    }
+     return (_unpack = Completer<void>()).future;
+   }
+ 
+@@ -168,6 +173,29 @@ Future<GateRig> pumpGate(
+   return GateRig(fake, account, ProviderScope.containerOf(tester.element(find.byType(RootGate))), starts);
+ }
+ 
++Future<GateRig> pumpGateWithFootprint(
++  WidgetTester tester, {
++  required LocalRuntimeState runtime,
++  required LocalFootprint footprintValue,
++}) async {
++  final fake = UnpackingRuntime(runtime);
++  final starts = <int>[];
++  usePhoneSurface(tester);
++  await tester.pumpWidget(
++    goldenApp(
++      home: const RootGate(home: Scaffold(body: Text('home'))),
++      brightness: Brightness.light,
++      overrides: [
++        localRuntimeProvider.overrideWith(() => fake),
++        footprint(footprintValue),
++        settingsProvider.overrideWith(() => FakeSettings(const AppSettings(loaded: true))),
++      ],
++    ),
++  );
++  await frames(tester);
++  return GateRig(fake, RecordingAccount(), ProviderScope.containerOf(tester.element(find.byType(RootGate))), starts);
++}
++
+ /// 外观's 继续, then 跳过 on 想让 DSH Go 帮你做哪些事: on to what comes next.
+ Future<void> pastAppearance(WidgetTester tester) async {
+   await tester.tap(find.widgetWithText(FilledButton, '继续'));
+diff --git a/app/test/onboarding/parallel_setup_test.dart b/app/test/onboarding/parallel_setup_test.dart
+index dc83df54..408453bd 100644
+--- a/app/test/onboarding/parallel_setup_test.dart
++++ b/app/test/onboarding/parallel_setup_test.dart
+@@ -1,3 +1,5 @@
++import 'dart:async';
++
+ // First run on this phone sets up while the runtime unpacks
+ // (docs/design/onboarding-parallel-setup.md): 本机 starts the unpack once and
+ // moves on; 外观 and 连接 DeepSeek follow with the unpack in a capsule; done
+@@ -23,6 +25,7 @@ import 'package:flutter/material.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
++import '../shell/golden_harness.dart' show goldenApp, usePhoneSurface;
+ import '../performance/support.dart';
+ import 'local_optional_support.dart';
+ import 'parallel_setup_support.dart';
+@@ -447,6 +450,80 @@ void main() {
+   });
+ 
+   group('the other ways are as they were', () {
++    testWidgets('Root stays on 本机 through a status refresh, an explicit Remote still goes there', (tester) async {
++      final rig = await pumpGate(
++        tester,
++        runtime: const LocalRuntimeState(
++          loaded: true,
++          status: RuntimeStatus(phase: RuntimePhase.notInstalled, bundledVersion: bundled, rootRuntime: true),
++        ),
++      );
++      expect(tester.getSemantics(find.byKey(const ValueKey('runtime-option-local'))), isSemantics(isSelected: true));
++      expect(find.text('推荐'), findsNothing);
++
++      await tester.tap(find.byKey(const ValueKey('runtime-option-remote')));
++      await tester.pump(const Duration(milliseconds: 300));
++      expect(tester.getSemantics(find.byKey(const ValueKey('runtime-option-remote'))), isSemantics(isSelected: true));
++      rig.runtime.emit(
++        const RuntimeStatus(phase: RuntimePhase.notInstalled, bundledVersion: bundled, rootRuntime: true),
++      );
++      await frames(tester);
++      expect(tester.getSemantics(find.byKey(const ValueKey('runtime-option-remote'))), isSemantics(isSelected: true));
++      await tester.tap(find.widgetWithText(FilledButton, '继续'));
++      await frames(tester);
++      expect(find.byType(RemoteScreen), findsOneWidget);
++      expect(rig.runtime.calls, isEmpty);
++    });
++
++    testWidgets('Root keeps Local on a small or full phone and keeps the resource warning', (tester) async {
++      final rig = await pumpGateWithFootprint(
++        tester,
++        runtime: const LocalRuntimeState(
++          loaded: true,
++          status: RuntimeStatus(phase: RuntimePhase.notInstalled, bundledVersion: bundled, rootRuntime: true),
++        ),
++        footprintValue: fullPhone,
++      );
++      expect(find.text('推荐'), findsOneWidget);
++      expect(find.text('存储空间不足，需要约 900 MB'), findsOneWidget);
++      expect(tester.getSemantics(find.byKey(const ValueKey('runtime-option-local'))), isSemantics(isSelected: true));
++      await tester.tap(find.widgetWithText(FilledButton, '继续'));
++      await frames(tester);
++      expect(rig.runtime.calls, ['install']);
++    });
++
++    testWidgets('a normal build keeps the remote suggestion on a small phone', (tester) async {
++      await pumpGateWithFootprint(
++        tester,
++        runtime: const LocalRuntimeState(
++          loaded: true,
++          status: RuntimeStatus(phase: RuntimePhase.notInstalled, bundledVersion: bundled),
++        ),
++        footprintValue: smallPhone,
++      );
++      expect(find.text('推荐'), findsOneWidget);
++      expect(tester.getSemantics(find.byKey(const ValueKey('runtime-option-remote'))), isSemantics(isSelected: true));
++    });
++
++    testWidgets('an independent setup page waits for loaded before it installs', (tester) async {
++      final runtime = UnpackingRuntime(const LocalRuntimeState());
++      runtime.installGate = Completer<void>();
++      usePhoneSurface(tester);
++      await tester.pumpWidget(
++        goldenApp(
++          home: RuntimeSetupPage(onDone: () {}),
++          brightness: Brightness.light,
++          overrides: [localRuntimeProvider.overrideWith(() => runtime)],
++        ),
++      );
++      await frames(tester, 3);
++      expect(runtime.calls, isEmpty);
++
++      runtime.state = const LocalRuntimeState(loaded: true, status: missingStatus);
++      await frames(tester, 3);
++      expect(runtime.calls, ['install']);
++    });
++
+     testWidgets('远程主机: no unpack, no setup step', (tester) async {
+       final rig = await pumpGate(tester);
+       await tester.tap(find.byKey(const ValueKey('runtime-option-remote')));
+diff --git a/app/test/share/support.dart b/app/test/share/support.dart
+index d2d512f4..c7d85e9d 100644
+--- a/app/test/share/support.dart
++++ b/app/test/share/support.dart
+@@ -19,6 +19,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:flutter_riverpod/misc.dart' show Override;
+ import 'package:flutter_test/flutter_test.dart';
++import 'package:val_latex_flutter/val_latex_flutter.dart' show MathFont, MathPainter;
+ 
+ import '../chat/support/harness.dart' show loadTestFonts;
+ 
+@@ -126,6 +127,12 @@ Future<void> pumpShareCard(
+   bool settle = true,
+ }) async {
+   await tester.runAsync(loadTestFonts);
++  await tester.runAsync(() => MathPainter.preloadFont(MathFont.latinModern));
++  expect(
++    MathPainter.fontGeneration,
++    greaterThan(0),
++    reason: 'the Latin Modern math font must be ready before share-card goldens',
++  );
+   tester.view.devicePixelRatio = 2;
+   tester.view.physicalSize = const Size(ShareCard.width * 2, 4800 * 2);
+   addTearDown(tester.view.reset);
+diff --git a/app/test/shell/shell_logic_test.dart b/app/test/shell/shell_logic_test.dart
+index 4471c623..b3c751fb 100644
+--- a/app/test/shell/shell_logic_test.dart
++++ b/app/test/shell/shell_logic_test.dart
+@@ -182,6 +182,8 @@ void main() {
+     test('runtime errors read as sentences', () {
+       expect(humanizeRuntimeError('install failed: 存储空间不足：需要约 640 MB，当前可用 212 MB'), '存储空间不足：需要约 640 MB，当前可用 212 MB');
+       expect(humanizeRuntimeError('DSH exited unexpectedly (code 137)'), '引擎意外退出了');
++      expect(humanizeRuntimeError('install failed: root unavailable'), '需要授权');
++      expect(humanizeRuntimeError('install failed: unexpected extract error'), isNull);
+       expect(humanizeRuntimeError(null), isNull);
+       expect(humanizeRuntimeError('install failed: raw native exception'), isNull);
+       expect(humanizeRuntimeError('start failed: token=secret'), isNull);
+diff --git a/docs/design/root-runtime.md b/docs/design/root-runtime.md
+index c64e22d2..bc183423 100644
+--- a/docs/design/root-runtime.md
++++ b/docs/design/root-runtime.md
+@@ -64,13 +64,16 @@ flowchart TB
+ | 容器路径 | 类型 / 来源 | 挂载选项 | 说明 |
+ |---|---|---|---|
+ | `/` | `filesDir/runtime/rootfs` | `readonly: false` | 复用原版解压的 Ubuntu 24.04 rootfs |
+-| `/dev` | `tmpfs` | `nosuid, noexec, mode=755` | 由 `runc` 在私有 tmpfs 上自动创建标准设备节点（`null`、`zero`、`full`、`random`、`urandom`、`tty`）与标准流符号链接，不整体 bind 宿主 `/dev` |
++| `/dev` | 宿主 `/dev` | `rbind, rprivate` | 将宿主 `/dev` 及其子挂载 bind 到容器 |
+ | `/proc` | `proc` | `nosuid, noexec, nodev` | 容器内 procfs 挂载 |
+ | `/dev/pts` | `devpts` | `nosuid, noexec, newinstance, ptmxmode=0666, mode=0620` | 独立伪终端实例 |
+-| `/dev/shm` | `tmpfs` | `nosuid, noexec, nodev, mode=1777, size=16m` | 共享内存 |
+-| `/sys` | `sysfs` | `nosuid, noexec, nodev, ro` | 只读 sysfs |
++| `/dev/shm` | `tmpfs` | `nosuid, noexec, nodev, mode=1777` | 共享内存 |
++| `/sys` | 宿主 `/sys` | `rbind, rprivate` | 将宿主 `/sys` 及其子挂载 bind 到容器 |
++| `/system`、`/apex`、`/linkerconfig` | 同名宿主路径（存在时） | `rbind, rprivate` | `DshRuncClient` 按路径是否存在添加挂载 |
+ | 调用方额外挂载（当前开启共享存储时为 `PhoneStorage.binds()`） | `bind`（消费调用方全部 `RootLaunch.Bind`） | `rbind, rprivate` | `rbind` 保留 `/storage` 下各 FUSE 子挂载可见性，`rprivate` 防止挂载传播回宿主；关闭时传空表 |
+ 
++OCI `linux.resources.devices` 规则允许所有设备类型以 `rwm` 访问。
++
+ 4. **DNS 与 Node.js 解析**：
+    - 启动前由 `RuntimeController` 调用 `GuestSetup.writeResolvConf(app, installer.rootfs)` 写入 DNS 配置。
+    - 复用原版 `manifest.launchArgv` 与 `NODE_OPTIONS` DNS 注入逻辑。
+@@ -103,9 +106,9 @@ Android 真机 `/proc` 通常挂载为 `hidepid=invisible`，普通 App UID 无
+ 
+ | 项目 | 当前状态与说明 |
+ |---|---|---|
+-| **Android 系统命令（Binder / `cmd` / `am` / `pm`）** | 当前 OCI 模板仅挂载 Ubuntu 基础环境与可选共享存储，未将宿主 `/system`、`/apex` 或 `/dev/binder` 注入容器；Android 手机操控继续由宿主侧 App 无障碍 / 特权通道执行。 |
++| **Android 系统命令（`cmd` / `am` / `pm`）** | 宿主 `/dev`、`/sys` 与存在时的 `/system`、`/apex`、`/linkerconfig` 挂载规则见上表。容器默认 `PATH` 不含 `/system/bin`；Root PTY 调用 Android 命令时使用绝对路径（如 `/system/bin/cmd`），或仅为该命令设置 `PATH`。手机操控仍由宿主侧 App 处理。 |
+ | **PRoot 伪硬链接迁移（`.l2s`）** | 若已有 rootfs 含 `.l2s` 文件，启动前会被 `DirectLaunch.compatibilityReason` 拦截并报 `L2S_PRESENT`，需先完成链接迁移或重置运行时。 |
+-| **Root 框架与架构验证范围** | 公开预发布 `v1.0.9-internal.4` 仅含 ARM64 APK；签名、ABI、资源和 SHA-256 静态检查通过，尚无 ARM64 设备运行验证。x86_64 验收使用同源码模拟器包。**SukiSU Ultra（debug）**：UID 0 主链、PTY、Phone MCP、宿主视图、网络、权限、存储关闭与生命周期通过；**标准 KernelSU（debug）**：同源码调试 APK 下 UID 0 主链、PTY、Phone MCP、宿主视图、网络与清理通过；**Magisk（debug）**：UID 0 Main、13 项 Phone MCP、宿主视图、DNS/HTTPS 与通知 Stop 清理通过；**KernelSU Next（x86_64 release）**：UID 0 Main、PTY、13 项 Phone MCP、宿主视图、DNS/HTTPS、UI Stop/Start 通过，一次 `pm list packages -U` 查询超时且未重试；**APatch**：Android 16 已到 Package Manager 就绪，但普通 App `su` 到 `RootService` 主链尚未通过，没有 App UID 0 运行证据。 |
++| **Root 框架与架构验证范围** | 较早 `v1.0.9-internal.4` 的多框架结果只适用于对应模拟器构建。当前公开预发布包的框架、ABI 与 Android 版本验证记录见 [dsh-su 架构与开发说明](../dsh-su.md)。 |
+ | **文件属主与升级重置** | 容器以 UID 0 写入 rootfs（如 `/root`、`/tmp/dsh-web.pid`）；App 侧跳过启动前 `dsh-web.pid` 删除检查，重置与升级时需确保容器已停止且无残留挂载。 |
+ 
+ ## 参考规范与上游组件
+diff --git a/docs/dsh-su.md b/docs/dsh-su.md
+index f4dee82c..9ffd4ae6 100644
+--- a/docs/dsh-su.md
++++ b/docs/dsh-su.md
+@@ -51,25 +51,30 @@ flowchart TB
+ 
+ ## 兼容目标与当前验证状态
+ 
+-公开预发布版 `v1.0.9-internal.4` 已发布，Release 仅含 ARM64 APK、`SHA256SUMS` 与 `update.json`。ARM64 包已通过签名、ABI、资源和哈希静态检查，尚无 ARM64 设备运行验证。x86_64 验收使用同源码模拟器构建，具体构建风味按 Root 框架列出：
++SukiSU Ultra、KernelSU、Magisk、KernelSU Next 与 APatch 均为 `dsh-Su` 的兼容目标；验证结论按版本、ABI、Root 框架与 Android 版本分别记录。当前公开预发布版为 [`v1.0.9-internal.9`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9)（源码提交 `0eb20499d3c9e392e1c561ad55ab1d315729ea94`，`versionCode` `11041140`），提供正式签名的 `x86_64` 与 `arm64-v8a` APK、公开元数据及 SHA-256 校验文件。
+ 
+ ### Root 框架兼容状态
+ 
+-| Root 框架 | 当前状态 | 已验证范围与进展 |
++| Root 框架 | 适用版本与环境 | 已验证范围与当前边界 |
+ | --- | --- | --- |
+-| **SukiSU Ultra（x86_64）** | 模拟器主链路已验证 | 同源码 x64 debug APK SHA-256 `c77f1a6a25c39705e9d6424d76ac14ccbfaa41114320b13225ccab3659ba1e72`。真实 App 启动后 Node 以 UID 0 监听 `127.0.0.1:3080`；原 UI PTY 与 Phone MCP 13 项工具通过，`apps` / `screen` 调用成功；Android 宿主视图、DNS、无密钥 HTTPS 401、录音权限由首次引擎启动自授予、存储 Off 无挂载、UI Stop/Start 与 force-stop 后重启均通过。 |
+-| **KernelSU（标准版，x86_64 debug）** | 同源码模拟器验收通过 | KernelSU `3.3.1` / `32680`，UAPI 5、LKM、SELinux Enforcing。相同调试 APK 下，真实 App UID 0 主链、PTY、Phone MCP 13 项工具、Android 宿主视图、DNS、无密钥 HTTPS 200、UI Stop/Start 清理均通过。 |
+-| **Magisk（x86_64 debug）** | 同源码模拟器验收通过 | internal.4 调试包完成 UID 0 Main、Phone MCP 13 项工具、Android 宿主视图、DNS/HTTPS 与通知 Stop 清理。 |
+-| **KernelSU Next（x86_64 release）** | 同构建号模拟器验收通过 | internal.4 x86_64 release-flavor 包通过 UID 0 Main、PTY、Phone MCP 13 项工具、Android 宿主视图、DNS/HTTPS、UI Stop/Start。一次 `pm list packages -U` 查询超时且未重试；宿主 PTY 的包路径查询成功。 |
+-| **APatch** | App RootService 链未通过 | Android 16 已到 Package Manager 就绪；普通 App 的 `su` 到 `RootService` 主链仍在调通，当前没有 App UID 0 运行证据。 |
++| **SukiSU Ultra（x86_64，当前公开包）** | `v1.0.9-internal.9` · Android 16（API 36） | 从 `internal.8` 覆盖升级并保留 UID `10156` 后，进入 RootReady；RootTerminal 为 UID 0，宿主 Node 为 UID 0，普通停止后 30 秒检查通过。 |
++| **SukiSU Ultra（x86_64，当前公开包）** | `v1.0.9-internal.9` · Android 17（API 37）模拟器 | SukiSU Ultra `41140` LKM 环境、ANGLE/swangle 配置下，重置产品数据、重新解包后进入 RootReady；Node SDK 37、Node crypto、DNS、HTTPS 与停止后 30 秒检查通过。 |
++| **SukiSU Ultra（x86_64，前一构建）** | `v1.0.9-internal.8` · Android 16（API 36） | RootReady 后五项平台 API、Node crypto、Android 绝对路径工具、DNS/HTTPS、Phone MCP `apps` / `screen` 语义返回及 Files 文本预览通过；38 字节文本与 256 字节零值文件通过 Files 四种 `Open` / `Share` 路径读回及哈希核对。`handoff` 回复与停止通知完成时，运行中的 3080 服务仍在，App 行按钮消失；普通停止通过。此行记录为前一构建结果，不表示这些项目均在 `internal.9` 重测。 |
++| **SukiSU Ultra（arm64-v8a，当前公开包）** | `v1.0.9-internal.9` · Root 框架验收进行中 | SukiSU Ultra 的核心检查点已通过，完整功能验收尚未完成。 |
++| **APatch（arm64-v8a，当前公开包）** | `v1.0.9-internal.9` · Root 框架验收进行中 | 当前检查停留在启动画面首帧，尚未完成 Root 运行验收。 |
++| **SukiSU Ultra（x86_64，历史包）** | `v1.0.9-internal.6` · Android 16（API 36） | 已验证 RootReady、五项平台状态、Phone MCP `apps` / `screen`、UID 0 PTY、Node crypto、DNS/HTTPS、文本预览与正常 UI Stop。该包的 Files 二进制 `Open` / `Share` 及符号链接跟随未验收。 |
++| **APatch（arm64-v8a，历史包）** | `v1.0.9-internal.6` · Android 14（API 34） | APatch `11282` / KernelPatch `0.13.9` 下，已验证 RootReady、平台状态、Phone MCP `apps` / `screen`、UID 0 PTY、Node crypto、DNS/HTTPS、共享存储读写，以及关闭 Legacy `su` compatibility 后的冷启动和 UI Stop。 |
++| **SukiSU Ultra（arm64-v8a，历史包）** | `v1.0.9-internal.6` · Android 14（API 34） | 已验证 RootReady、平台状态诊断回读与通知栏 Stop；产品端网络、PTY、Phone MCP、共享存储及最终 UI Stop 未完成。 |
++| **KernelSU / Magisk / KernelSU Next（历史记录）** | `v1.0.9-internal.4` · x86_64 模拟器 | 当时的同代构建通过 UID 0 主链、Phone MCP 工具列表、Android 宿主视图、DNS/HTTPS 与 Stop 回收；这些结果不代表对当前公开包的验证。 |
++| **启动兼容性开发验证** | 下一预发布构建待验收 | APatch 官方 `apd` 支持 `-c`；API 34 模拟器中实际 `su` 分发到启动入口时的参数差异仍待确认。无参 `su` + stdin bootstrap 修复已通过 Native 120 suites / 894 tests，新预发布包尚待全新安装验收。Android 17（API 37）模拟器在宿主 QEMU 启动阶段异常退出，兼容验证未完成。 |
+ 
+ ### 功能模块进展
+ 
+ | 模块 | 状态 | 说明 |
+ | --- | --- | --- |
+-| 构建入口与 ARM64 预发布包 | 公开预发布已发布 | [Release `v1.0.9-internal.4`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.4) 仅含 ARM64 APK、`SHA256SUMS` 与 `update.json`。APK SHA-256：`6964950b0fd5b3c8e5b402d303e097a2654e9a24a7566aaf4abf86fcaa58776a`；签名、ABI、资源与哈希静态检查通过，尚无 ARM64 设备运行验证。 |
+-| `RootService` + `runc` 启动链 | x86_64 已验证 | `DshRuncClient` 与 `RootProbeService` 已支持默认绑定与私有 `su` 候选 `bindOrTask` 回退、启动期取消 FD 门控、PFD 标准流转发及 `runc kill/delete` 退出回收。 |
+-| 权限自授予与共享存储挂载 | x86_64 已验证 | Root 通道自动权限授予（核验系统实际权限值）以及共享存储开启时 `rbind` + `rprivate` 读取宿主 `Download`、关闭时自动重启并移除挂载配置已在 x86_64 验证通过。 |
++| 公开预发布制品（`v1.0.9-internal.9`） | 双架构已发布 | [Release `v1.0.9-internal.9`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.0.9-internal.9) 提供 `x86_64` 与 `arm64-v8a` APK、公开元数据及 SHA-256 校验文件。 |
++| `RootService` + `runc` 启动链 | 当前包 x86_64 已验证 | `internal.9` 在 SukiSU Ultra Android 16、17 模拟器验证启动与停止；arm64-v8a 的当前包验收仍在进行。历史 `internal.6` 记录见上表。 |
++| 权限、文件与手机工具 | 按版本记录 | `internal.8` 在 SukiSU Ultra x86_64 / Android 16 验证五项平台 API、Node crypto、Android 绝对路径工具、DNS/HTTPS、Phone MCP `apps` / `screen` 及 Files 文本和二进制预览读回。`handoff` 回复与停止通知完成时，3080 服务仍在运行且 App 行按钮消失；同构建普通 Stop 通过。`internal.9` 已通过 x86_64 覆盖升级后的 RootReady、UID 检查、普通停止及 Android 17 模拟器启动和停止检查；未将 `internal.8` 的其他功能检查外推到当前包。 |
+ 
+ ## 构建与验证命令
+ 

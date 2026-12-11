@@ -1,0 +1,101 @@
+diff --git a/app/test/chat/header_schedule_golden_test.dart b/app/test/chat/header_schedule_golden_test.dart
+index cd2b0ed4..11b63dd7 100644
+--- a/app/test/chat/header_schedule_golden_test.dart
++++ b/app/test/chat/header_schedule_golden_test.dart
+@@ -8,6 +8,7 @@ import 'package:dsh_app/state/header_schedule_state.dart';
+ import 'package:dsh_app/state/models_state.dart';
+ import 'package:dsh_app/state/schedule_editor_state.dart';
+ import 'package:dsh_app/state/sessions_state.dart';
++import 'package:dsh_app/runtime/runtime_state.dart';
+ import 'package:dsh_app/ui/chat/chat_header.dart';
+ import 'package:dsh_app/ui/chat/model_sheet.dart';
+ import 'package:dsh_app/ui/common/status_dot.dart';
+@@ -87,6 +88,7 @@ Future<void> _pump(WidgetTester tester, Widget body, List<ScheduleTask> tasks, B
+       brightness: brightness,
+       overrides: [
+         activeConnectionProvider.overrideWithValue(AsyncData<HostConnection?>(fakeConnection)),
++        localRuntimeProvider.overrideWith(StaticRuntime.new),
+         sessionsProvider.overrideWith(FakeSessions.new),
+         currentSessionProvider.overrideWith(() => FixedSession('s1')),
+         modelCatalogProvider.overrideWith((ref) async => testCatalog),
+diff --git a/app/test/media/media_market_test.dart b/app/test/media/media_market_test.dart
+index 772535e2..01bb6853 100644
+--- a/app/test/media/media_market_test.dart
++++ b/app/test/media/media_market_test.dart
+@@ -1,3 +1,4 @@
++import 'package:dsh_app/l10n/l10n.dart';
+ import 'package:dsh_app/state/media_generation.dart';
+ import 'package:dsh_app/state/plugins_state.dart';
+ import 'package:dsh_app/ui/plugins/plugin_detail_sheet.dart';
+@@ -79,7 +80,12 @@ void main() {
+     await tester.tap(find.text('在此主机上安装'));
+     await tester.pumpAndSettle();
+     expect(find.byType(MarketPluginSheet), findsOneWidget);
+-    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, '需要 DSH Go 1.0.2 或更高版本')).onPressed, isNull);
++    final requiredVersion = find.text(lookupL10n(AppLocale.zhCN).marketNeedsApp('1.0.2'));
++    expect(requiredVersion, findsOneWidget);
++    expect(
++      tester.widget<FilledButton>(find.ancestor(of: requiredVersion, matching: find.byType(FilledButton))).onPressed,
++      isNull,
++    );
+     expect(carrier.argsOf('pluginManager/installBundle'), isEmpty);
+   });
+ 
+diff --git a/app/test/settings/direct_engine_settings_test.dart b/app/test/settings/direct_engine_settings_test.dart
+index b1e32da6..6c30e21f 100644
+--- a/app/test/settings/direct_engine_settings_test.dart
++++ b/app/test/settings/direct_engine_settings_test.dart
+@@ -256,7 +256,7 @@ void main() {
+     final runtime = _Runtime(const RuntimeStatus(phase: RuntimePhase.installed));
+     final bridge = _Bridge();
+     await show(tester, runtime, bridge);
+-    expect(tile(tester).onChanged, isNull);
++    expect(find.byType(SettingsSwitchTile), findsNothing);
+     runtime.update(const RuntimeStatus(phase: RuntimePhase.installed, directEngineEnabled: true));
+     await tester.pumpAndSettle();
+     expect(tile(tester).onChanged, isNotNull);
+diff --git a/app/test/system_entry/launcher_icon_geometry_test.dart b/app/test/system_entry/launcher_icon_geometry_test.dart
+index efaa8293..deab4e40 100644
+--- a/app/test/system_entry/launcher_icon_geometry_test.dart
++++ b/app/test/system_entry/launcher_icon_geometry_test.dart
+@@ -94,7 +94,6 @@ void main() {
+     final xml = readRes('xml/shortcuts.xml');
+     final entry = _source('shortcuts/EntryActivity.kt');
+     final gradle = File('android/app/build.gradle.kts').readAsStringSync();
+-    final applicationId = RegExp(r'applicationId = "([^"]+)"').firstMatch(gradle)!.group(1)!;
+     final strings = readRes('values-zh/entry_strings.xml');
+ 
+     final shortcuts = RegExp(r'<shortcut\b([\s\S]*?)</shortcut>').allMatches(xml).map((m) => m.group(1)!).toList();
+@@ -121,13 +120,30 @@ void main() {
+     });
+ 
+     test('point at EntryActivity with the actions it knows', () {
++      final namespaceMatch = RegExp(r'^\s*namespace\s*=\s*"([^"]+)"\s*$', multiLine: true).firstMatch(gradle);
++      expect(namespaceMatch, isNotNull, reason: 'Android namespace not found in app Gradle file');
++      final namespace = namespaceMatch!.group(1)!;
++      final rootRuntime = RegExp(
++        r'^\s*val rootRuntime\s*=\s*\(project\.findProperty\("dsh\.rootRuntime"\) as\? String\)\s*==\s*"true"\s*$',
++        multiLine: true,
++      ).firstMatch(gradle);
++      expect(rootRuntime, isNotNull, reason: 'root runtime build property not found in app Gradle file');
++      final applicationIds = RegExp(
++        r'^\s*applicationId\s*=\s*if\s*\(rootRuntime\)\s*"([^"]+)"\s*else\s*"([^"]+)"\s*$',
++        multiLine: true,
++      ).firstMatch(gradle);
++      expect(applicationIds, isNotNull, reason: 'conditional applicationId not found in app Gradle file');
++      final rootApplicationId = applicationIds!.group(1)!;
++      final regularApplicationId = applicationIds.group(2)!;
++      expect(regularApplicationId, namespace);
++      expect(rootApplicationId, isNot(namespace));
+       expect(
+         [for (final s in shortcuts) attr(s, 'action')],
+         [_constant(entry, 'ACTION_NEW_CHAT'), _constant(entry, 'ACTION_VOICE')],
+       );
+       for (final s in shortcuts) {
+-        expect(attr(s, 'targetPackage'), applicationId);
+-        expect(attr(s, 'targetClass'), '$applicationId.shortcuts.EntryActivity');
++        expect(attr(s, 'targetPackage'), r'${applicationId}');
++        expect(attr(s, 'targetClass'), '$namespace.shortcuts.EntryActivity');
+       }
+     });
+   });

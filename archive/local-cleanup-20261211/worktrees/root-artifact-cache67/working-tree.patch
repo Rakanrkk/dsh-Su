@@ -1,0 +1,1198 @@
+diff --git a/app/lib/state/artifact_files.dart b/app/lib/state/artifact_files.dart
+index f8e57617..9ce40b1c 100644
+--- a/app/lib/state/artifact_files.dart
++++ b/app/lib/state/artifact_files.dart
+@@ -14,12 +14,14 @@ import 'package:share_plus/share_plus.dart';
+ import '../l10n/l10n.dart';
+ import 'artifacts.dart';
+ import 'connection_state.dart';
++import 'hosts_state.dart';
+ 
+ /// Largest file fetched from a remote Host for open / share / save.
+ const maxRemoteArtifactBytes = 300 * 1024 * 1024;
+ 
+ /// Largest remote image fetched just to draw a thumbnail.
+ const maxThumbnailBytes = 8 * 1024 * 1024;
++const _rootRuntimeBuild = bool.fromEnvironment('DSH_ROOT_RUNTIME');
+ 
+ /// Why an artifact action could not run (beyond Host and platform errors).
+ class ArtifactError implements Exception {
+@@ -63,12 +65,16 @@ class ArtifactFiles {
+   ArtifactFiles({
+     required this.connection,
+     required this.channel,
++    this.selectedHost,
++    this.rootRuntime = false,
+     Future<void> Function(ShareParams params)? share,
+     Future<Directory> Function()? cacheRoot,
+   }) : _share = share ?? _systemShare,
+        _cacheRoot = cacheRoot ?? getTemporaryDirectory;
+ 
+   final HostConnection? connection;
++  final HostRef? selectedHost;
++  final bool rootRuntime;
+   final FilesChannel channel;
+   final Future<void> Function(ShareParams params) _share;
+   final Future<Directory> Function() _cacheRoot;
+@@ -77,22 +83,33 @@ class ArtifactFiles {
+     await SharePlus.instance.share(params);
+   }
+ 
+-  bool get isLocal => connection?.isLocal ?? false;
++  bool get isLocal => selectedHost?.isLocal ?? connection?.isLocal ?? false;
+ 
+-  /// Whether open / share / save can get at the file at all.
++  bool get _connectionMatchesSelection {
++    final conn = connection;
++    final host = selectedHost;
++    if (conn == null || host == null) return conn != null;
++    if (host.kind == HostKind.local) return conn.isLocal && conn.kind == HostKind.local;
++    return !conn.isLocal && conn.kind == host.kind && conn.hostId == host.id;
++  }
++
++  /// Whether open / share / save can get at the selected Host's file.
+   bool get canFetch {
+     final conn = connection;
+-    return conn != null && (conn.isLocal || conn.client.canReadFileBytes);
++    if (conn == null) return isLocal;
++    if (!_connectionMatchesSelection) return false;
++    return conn.isLocal || conn.client.canReadFileBytes;
+   }
+ 
+   /// Whether the Host can turn Office files into PDFs for a preview.
+-  bool get canConvertOffice => connection?.client.supportsEndpoint('officeToPdf/render') ?? false;
++  bool get canConvertOffice =>
++      _connectionMatchesSelection && (connection?.client.supportsEndpoint('officeToPdf/render') ?? false);
+ 
+   /// A PDF of an Office file, converted by the Host (as the official Web
+   /// client previews them) and kept in the cache until the file changes.
+   Future<File> officePdf(String sessionId, Artifact artifact) async {
+     final conn = connection;
+-    if (conn == null) throw const ArtifactError('offline');
++    if (conn == null || !_connectionMatchesSelection) throw const ArtifactError('offline');
+     if (!canConvertOffice) throw const ArtifactError('unsupported');
+     final client = conn.client;
+     final stat = await client.statFile(sessionId, artifact.path);
+@@ -112,6 +129,12 @@ class ArtifactFiles {
+     return target;
+   }
+ 
++  Future<File> _resolveNative(String path) async {
++    final host = await channel.resolveGuest(path);
++    if (host == null) throw const ArtifactError('missing');
++    return File(host);
++  }
++
+   /// An Android file holding [artifact]; [onProgress] gets 0–1 (null while
+   /// the size is unknown) during a download.
+   Future<File> materialize(
+@@ -121,58 +144,122 @@ class ArtifactFiles {
+     int maxBytes = maxRemoteArtifactBytes,
+   }) async {
+     final conn = connection;
+-    if (conn == null) throw const ArtifactError('offline');
++    if (conn == null) {
++      if (!isLocal) throw const ArtifactError('offline');
++      return _resolveNative(artifact.path);
++    }
++    if (!_connectionMatchesSelection) throw const ArtifactError('offline');
+     if (conn.isLocal) {
++      if (rootRuntime) {
++        if (!conn.client.canReadFileBytes) return _resolveNative(artifact.path);
++        try {
++          final stat = await conn.client.statFile(sessionId, artifact.path);
++          final sourcePath = stat.absolutePath.isEmpty ? artifact.path : stat.absolutePath;
++          final key = _fnv('local-api\n${conn.hostId ?? 'local'}\n$sessionId\n$sourcePath');
++          return await _downloadToCache(
++            client: conn.client,
++            sessionId: sessionId,
++            path: artifact.path,
++            artifact: artifact,
++            stat: stat,
++            cacheKey: key,
++            maxBytes: maxBytes,
++            cacheRoot: _cacheRoot,
++            onProgress: onProgress,
++            requireVersion: true,
++          );
++        } on DshTransportException {
++          return _resolveNative(artifact.path);
++        } on DshCarrierLostException {
++          return _resolveNative(artifact.path);
++        } on DshClosedException {
++          return _resolveNative(artifact.path);
++        } on DshHttpException catch (error) {
++          if (error.statusCode == 404) return _resolveNative(artifact.path);
++          rethrow;
++        } on DshRemoteException catch (error) {
++          if (error.code == 'METHOD_NOT_ALLOWED' || error.code == 'workspace-file/unsupported') {
++            return _resolveNative(artifact.path);
++          }
++          rethrow;
++        }
++      }
++      DshFileStat? stat;
++      (Object, StackTrace)? statFailure;
++      try {
++        stat = await conn.client.statFile(sessionId, artifact.path);
++      } catch (error, stack) {
++        statFailure = (error, stack);
++      }
++      final cacheVersion = stat != null && stat.absolutePath.isNotEmpty && stat.version.isNotEmpty;
++      final root = cacheVersion ? await _cacheRoot() : null;
++      final nativeKey = cacheVersion
++          ? _fnv('local\n${conn.hostId ?? 'local'}\n$sessionId\n${stat.absolutePath}\n${stat.version}')
++          : null;
++      final nativeDir = nativeKey == null ? null : Directory('${root!.path}/artifacts/$nativeKey');
++      final nativeTarget = nativeDir == null ? null : File('${nativeDir.path}/${_safeName(artifact.name)}');
++      if (nativeTarget?.existsSync() == true) return nativeTarget!;
++
+       final host = await channel.resolveGuest(artifact.path);
+-      if (host == null) throw const ArtifactError('missing');
+-      return File(host);
++      if (host != null) {
++        final resolved = File(host);
++        if (!cacheVersion || !_isManagedRootArtifact(resolved, root!)) return resolved;
++
++        Directory? staging;
++        try {
++          await nativeDir!.create(recursive: true);
++          staging = await nativeDir.createTemp('.part-');
++          final staged = File('${staging.path}/${_safeName(artifact.name)}');
++          if (nativeTarget!.existsSync()) return nativeTarget;
++          await resolved.rename(staged.path);
++          staged.renameSync(nativeTarget.path);
++          return nativeTarget;
++        } finally {
++          if (staging != null && await staging.exists()) await staging.delete(recursive: true);
++          if (await resolved.exists()) await resolved.delete();
++        }
++      }
++
++      if (stat == null) {
++        if (statFailure case final failure?) {
++          final (error, stack) = failure;
++          if (error is DshRemoteException || error is DshHttpException) {
++            Error.throwWithStackTrace(error, stack);
++          }
++        }
++        throw const ArtifactError('missing');
++      }
++      if (!conn.client.canReadFileBytes) throw const ArtifactError('unsupported');
++      final sourcePath = stat.absolutePath.isEmpty ? artifact.path : stat.absolutePath;
++      final readKey = _fnv('local-api\n${conn.hostId ?? 'local'}\n$sessionId\n$sourcePath');
++      return _downloadToCache(
++        client: conn.client,
++        sessionId: sessionId,
++        path: artifact.path,
++        artifact: artifact,
++        stat: stat,
++        cacheKey: readKey,
++        maxBytes: maxBytes,
++        cacheRoot: _cacheRoot,
++        onProgress: onProgress,
++        requireVersion: true,
++      );
+     }
+     final client = conn.client;
+     if (!client.canReadFileBytes) throw const ArtifactError('unsupported');
+     final stat = await client.statFile(sessionId, artifact.path);
+-    if (stat.bytes != null && stat.bytes! > maxBytes) throw const ArtifactError('workspace-file/too-large');
+-    final root = await _cacheRoot();
+     final key = _fnv('${conn.hostId ?? conn.label}\n$sessionId\n${artifact.path}');
+-    final dir = Directory('${root.path}/artifacts/$key');
+-    final target = File('${dir.path}/${_safeName(artifact.name)}');
+-    final marker = File('${dir.path}/.version');
+-    if (target.existsSync() && marker.existsSync() && marker.readAsStringSync() == stat.version) {
+-      if (await target.length() > maxBytes) throw const ArtifactError('workspace-file/too-large');
+-      return target;
+-    }
+-    await dir.create(recursive: true);
+-    // A thumbnail and its preview can download together. Each owns its
+-    // temporary directory, including cleanup after a failed read.
+-    final staging = await dir.createTemp('.part-');
+-    final part = File('${staging.path}/${_safeName(artifact.name)}');
+-    final sink = part.openWrite();
+-    var received = 0;
+-    try {
+-      try {
+-        await client.readFile(
+-          sessionId,
+-          artifact.path,
+-          maxBytes: maxBytes,
+-          onChunk: (chunk) {
+-            received += chunk.length;
+-            if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
+-            sink.add(chunk);
+-          },
+-          onProgress: onProgress == null
+-              ? null
+-              : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
+-        );
+-      } finally {
+-        await sink.close();
+-      }
+-      // Publish the file and its version without an await between them, so
+-      // another completed download cannot pair this version with its bytes.
+-      part.renameSync(target.path);
+-      marker.writeAsStringSync(stat.version);
+-      return target;
+-    } finally {
+-      await staging.delete(recursive: true);
+-    }
++    return _downloadToCache(
++      client: client,
++      sessionId: sessionId,
++      path: artifact.path,
++      artifact: artifact,
++      stat: stat,
++      cacheKey: key,
++      maxBytes: maxBytes,
++      cacheRoot: _cacheRoot,
++      onProgress: onProgress,
++    );
+   }
+ 
+   /// Opens [artifact] in the app Android picks for its type ([chooser]: the
+@@ -212,7 +299,7 @@ class ArtifactFiles {
+       return null;
+     }
+     final conn = connection;
+-    if (conn == null) return null;
++    if (conn == null || !_connectionMatchesSelection) return null;
+     if (!conn.isLocal) {
+       final stat = await conn.client.statFile(sessionId, artifact.path);
+       if ((stat.bytes ?? maxThumbnailBytes + 1) > maxThumbnailBytes) {
+@@ -225,6 +312,68 @@ class ArtifactFiles {
+   }
+ }
+ 
++Future<File> _downloadToCache({
++  required DshClient client,
++  required String sessionId,
++  required String path,
++  required Artifact artifact,
++  required DshFileStat stat,
++  required String cacheKey,
++  required int maxBytes,
++  required Future<Directory> Function() cacheRoot,
++  required void Function(double? progress)? onProgress,
++  bool requireVersion = false,
++}) async {
++  if (stat.bytes != null && stat.bytes! > maxBytes) throw const ArtifactError('workspace-file/too-large');
++  final root = await cacheRoot();
++  final dir = Directory('${root.path}/artifacts/$cacheKey');
++  final target = File('${dir.path}/${_safeName(artifact.name)}');
++  final marker = File('${dir.path}/.version');
++  if ((!requireVersion || stat.version.isNotEmpty) &&
++      target.existsSync() &&
++      marker.existsSync() &&
++      marker.readAsStringSync() == stat.version) {
++    if (await target.length() > maxBytes) throw const ArtifactError('workspace-file/too-large');
++    return target;
++  }
++  await dir.create(recursive: true);
++  final staging = await dir.createTemp('.part-');
++  final part = File('${staging.path}/${_safeName(artifact.name)}');
++  final sink = part.openWrite();
++  var received = 0;
++  try {
++    try {
++      await client.readFile(
++        sessionId,
++        path,
++        maxBytes: maxBytes,
++        onChunk: (chunk) {
++          received += chunk.length;
++          if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
++          sink.add(chunk);
++        },
++        onProgress: onProgress == null
++            ? null
++            : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
++      );
++    } finally {
++      await sink.close();
++    }
++    part.renameSync(target.path);
++    marker.writeAsStringSync(stat.version);
++    return target;
++  } finally {
++    await staging.delete(recursive: true);
++  }
++}
++
++bool _isManagedRootArtifact(File file, Directory cacheRoot) {
++  final name = file.uri.pathSegments.last;
++  return file.parent.absolute.path == Directory('${cacheRoot.path}/artifacts').absolute.path &&
++      name.startsWith('guest-artifact-') &&
++      name.endsWith('.tmp');
++}
++
+ String _safeName(String name) {
+   final cleaned = name.replaceAll(RegExp(r'[\x00-\x1f/\\:*?"<>|]'), '_').trim();
+   return cleaned.isEmpty ? 'file' : cleaned;
+@@ -240,10 +389,15 @@ String _fnv(String text) {
+   return hash.toRadixString(16).padLeft(8, '0');
+ }
+ 
+-final artifactFilesProvider = Provider<ArtifactFiles>(
+-  (ref) =>
+-      ArtifactFiles(connection: ref.watch(activeConnectionProvider).value, channel: ref.watch(filesChannelProvider)),
+-);
++final artifactFilesProvider = Provider<ArtifactFiles>((ref) {
++  final host = ref.watch(activeHostProvider);
++  return ArtifactFiles(
++    connection: ref.watch(activeConnectionProvider).value,
++    channel: ref.watch(filesChannelProvider),
++    selectedHost: host,
++    rootRuntime: _rootRuntimeBuild,
++  );
++});
+ 
+ /// [ArtifactFiles.thumbnail], cached per (session, path) while shown.
+ final artifactThumbnailProvider = FutureProvider.autoDispose.family<ImageProvider?, (String, String)>((ref, key) async {
+diff --git a/app/lib/ui/settings/diagnostics_page.dart b/app/lib/ui/settings/diagnostics_page.dart
+index c1b892d0..55f9f2c3 100644
+--- a/app/lib/ui/settings/diagnostics_page.dart
++++ b/app/lib/ui/settings/diagnostics_page.dart
+@@ -29,6 +29,15 @@ import '../common/brief_notice.dart';
+ class DiagnosticsPage extends ConsumerWidget {
+   const DiagnosticsPage({super.key});
+ 
++  static Uri? localRuntimeLaunchUri(RuntimeStatus status) {
++    if (!status.rootRuntime || !status.isRunning) return null;
++    final base = Uri.tryParse(status.baseUrl!);
++    if (base == null || base.scheme != 'http' || (base.host != '127.0.0.1' && base.host != 'localhost')) {
++      return null;
++    }
++    return base.replace(path: '/', queryParameters: {'token': status.token!});
++  }
++
+   static Map<String, Object?> report({
+     required LocalRuntimeState runtime,
+     required AppSettings settings,
+@@ -93,10 +102,14 @@ class DiagnosticsPage extends ConsumerWidget {
+     Future<void> publishForAi() async {
+       final published = await ref.read(diagnosticsPublisherProvider).publish();
+       if (!context.mounted) return;
+-      showBriefNotice(
+-        context,
+-        published == null ? l10n.diagnosticsForAiFailed : l10n.diagnosticsForAiDone,
+-      );
++      showBriefNotice(context, published == null ? l10n.diagnosticsForAiFailed : l10n.diagnosticsForAiDone);
++    }
++
++    Future<void> copyLocalRuntimeLink() async {
++      final uri = localRuntimeLaunchUri(ref.read(localRuntimeProvider).status);
++      if (uri == null) return;
++      await Clipboard.setData(ClipboardData(text: uri.toString()));
++      if (context.mounted) showBriefNotice(context, l10n.commonCopied);
+     }
+ 
+     return AppPage.list(
+@@ -126,6 +139,8 @@ class DiagnosticsPage extends ConsumerWidget {
+             InfoRow(label: l10n.pluginsAddress, value: status.baseUrl ?? '—', mono: true),
+             InfoRow(label: l10n.pluginsClient, value: connection),
+             InfoRow(label: 'API Key', value: settings.hasApiKey ? l10n.pluginsConfigured : l10n.commonNotSet),
++            if (localRuntimeLaunchUri(status) != null)
++              ListPageRow(icon: AppIcons.copy, title: l10n.commonCopyLink, onTap: copyLocalRuntimeLink),
+           ],
+         ),
+         DiagnosticsExportCard(
+diff --git a/app/test/bots/bots_golden_test.dart b/app/test/bots/bots_golden_test.dart
+index 4fca6ebb..d8591911 100644
+--- a/app/test/bots/bots_golden_test.dart
++++ b/app/test/bots/bots_golden_test.dart
+@@ -24,7 +24,7 @@ import 'support.dart';
+ void goldenBots(
+   String name,
+   Widget Function() home, {
+-  required FakeDsBotTransport Function() transport,
++  required FakeDsBotTransport Function(DateTime sampleAt) transport,
+   Future<void> Function(WidgetTester tester, FakeDsBotTransport transport)? before,
+   double height = 844,
+   List<Override> extra = const [],
+@@ -39,7 +39,7 @@ void goldenBots(
+       tester.view.padding = const FakeViewPadding(top: 32 * 2, bottom: 24 * 2);
+       tester.view.viewPadding = const FakeViewPadding(top: 32 * 2, bottom: 24 * 2);
+       addTearDown(tester.view.reset);
+-      final fake = transport();
++      final fake = transport(goldenSampleAt);
+       await tester.pumpWidget(
+         goldenApp(home: home(), brightness: brightness, overrides: [...dsBotOverrides(fake), ...extra]),
+       );
+@@ -69,15 +69,14 @@ Map<String, Object?> notice(int seq, String kind, String text, {String? roomId})
+ };
+ 
+ DateTime _today(int hour, int minute) {
+-  final now = DateTime.now();
+-  return DateTime(now.year, now.month, now.day, hour, minute);
++  return todayAt(hour, minute, sampleAt: goldenSampleAt);
+ }
+ 
+ void main() {
+   goldenBots(
+     'bots_home',
+     () => const BotsPage(),
+-    transport: FakeDsBotTransport.new,
++    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
+     before: (tester, fake) async {
+       fake
+         ..emit('notice', notice(1, 'message', '海报文案我今晚给出，先发你一版提纲。'))
+@@ -90,15 +89,17 @@ void main() {
+   goldenBots(
+     'bots_home_install',
+     () => const BotsPage(),
+-    transport: () => FakeDsBotTransport()..handlers['hello'] = (_) => throw const DshHttpException(404, 'missing'),
++    transport: (sampleAt) =>
++        FakeDsBotTransport(sampleAt: sampleAt)..handlers['hello'] = (_) => throw const DshHttpException(404, 'missing'),
+   );
+ 
+   goldenBots(
+     'bot_chat',
+     () => const BotChatPage(botId: 'm1'),
+-    transport: () => FakeDsBotTransport(
++    transport: (sampleAt) => FakeDsBotTransport(
+       team: sampleTeam(
+         working: false,
++        sampleAt: sampleAt,
+         questions: {
+           'm1c': {
+             'id': 'q1',
+@@ -110,13 +111,14 @@ void main() {
+           },
+         },
+       ),
++      sampleAt: sampleAt,
+     ),
+   );
+ 
+   goldenBots(
+     'room_chat_mention',
+     () => const RoomChatPage(roomId: 'r1'),
+-    transport: () => FakeDsBotTransport()
++    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt)
+       ..roomRunning = true
+       ..roomSpeaking = 'b3',
+     before: (tester, fake) async {
+@@ -125,21 +127,31 @@ void main() {
+     },
+   );
+ 
+-  goldenBots('bot_details', () => const BotDetailsPage(botId: 'm1'), transport: FakeDsBotTransport.new, height: 1500);
++  goldenBots(
++    'bot_details',
++    () => const BotDetailsPage(botId: 'm1'),
++    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
++    height: 1500,
++  );
+ 
+   goldenBots(
+     'room_details',
+     () => const RoomDetailsPage(roomId: 'r1'),
+-    transport: FakeDsBotTransport.new,
++    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
+     height: 1300,
+   );
+ 
+-  goldenBots('new_bot', () => const NewBotPage(), transport: FakeDsBotTransport.new, height: 980);
++  goldenBots(
++    'new_bot',
++    () => const NewBotPage(),
++    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
++    height: 980,
++  );
+ 
+   goldenBots(
+     'new_room_sheet',
+     () => const _SheetHost(),
+-    transport: FakeDsBotTransport.new,
++    transport: (sampleAt) => FakeDsBotTransport(sampleAt: sampleAt),
+     before: (tester, fake) async {
+       await tester.tap(find.text('open'));
+       for (var i = 0; i < 8; i++) {
+diff --git a/app/test/bots/room_continue_test.dart b/app/test/bots/room_continue_test.dart
+index ad029034..7ea79236 100644
+--- a/app/test/bots/room_continue_test.dart
++++ b/app/test/bots/room_continue_test.dart
+@@ -25,14 +25,15 @@ void main() {
+     double scale = 1,
+     double width = 390,
+     Brightness brightness = Brightness.light,
++    DateTime? sampleAt,
+   }) async {
+-    final team = sampleTeam(working: false);
++    final team = sampleTeam(working: false, sampleAt: sampleAt);
+     final room = (team['rooms'] as List).single as Map<String, Object?>;
+     room['paused'] = [
+       {'id': 'parked-1', 'botId': 'b2', 'name': 'Writer'},
+     ];
+     if (readOnly) team['readOnly'] = 'Another host owns this team';
+-    final fake = FakeDsBotTransport(team: team);
++    final fake = FakeDsBotTransport(team: team, sampleAt: sampleAt);
+     usePhoneView(tester);
+     tester.view.physicalSize = Size(width * 2, 1688);
+     await tester.pumpWidget(
+@@ -90,7 +91,7 @@ void main() {
+       });
+     }
+     testWidgets('paused group golden ${brightness.name}', (tester) async {
+-      await open(tester, brightness: brightness);
++      await open(tester, brightness: brightness, sampleAt: goldenSampleAt);
+       await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/room_paused_${brightness.name}.png'));
+     }, skip: !const bool.fromEnvironment('DSBOT_GOLDENS'));
+   }
+diff --git a/app/test/bots/support.dart b/app/test/bots/support.dart
+index a5ceb2d2..79d6f6a6 100644
+--- a/app/test/bots/support.dart
++++ b/app/test/bots/support.dart
+@@ -14,11 +14,14 @@ import 'package:flutter_riverpod/misc.dart' show Override;
+ import '../chat/support/harness.dart' show fakeConnection;
+ 
+ class FakeDsBotTransport implements DsBotTransport {
+-  FakeDsBotTransport({Map<String, Object?>? team}) {
+-    final data = team ?? sampleTeam();
++  FakeDsBotTransport({Map<String, Object?>? team, DateTime? sampleAt})
++    : chatItems = sampleChat(sampleAt: sampleAt),
++      roomItems = sampleRoomItems(sampleAt: sampleAt) {
++    final data = team ?? sampleTeam(sampleAt: sampleAt);
+     handlers.addAll({
+       'hello': (_) => helloAnswer(),
+-      'state': (payload) => payload['since'] == data['revision'] ? {...liveOf(data), 'unchanged': true} : data,
++      'state': (payload) =>
++          payload['since'] == data['revision'] ? {...liveOf(data, sampleAt: sampleAt), 'unchanged': true} : data,
+       'chat': (payload) => {'sessionId': '${payload['botId']}-c', 'items': chatItems, 'cursor': null},
+       'room-chat': (payload) => {
+         'roomId': payload['roomId'],
+@@ -41,8 +44,8 @@ class FakeDsBotTransport implements DsBotTransport {
+   final Map<String, Object? Function(Map<String, Object?> payload)> handlers = {};
+   final List<(String, Map<String, Object?>)> calls = [];
+ 
+-  List<Object?> chatItems = sampleChat();
+-  List<Object?> roomItems = sampleRoomItems();
++  List<Object?> chatItems;
++  List<Object?> roomItems;
+   bool roomRunning = false;
+   String? roomSpeaking;
+   Map<String, Object?> memory = sampleMemory();
+@@ -142,10 +145,10 @@ const tinyPhoto =
+     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAB20lEQVR4nA3LoRGGIBiA4X8FVzDZdQADkeqdA3hkmoUBvgEoNLLHANxRDW8gOACu4Ar+Pv35/Qa6gX5gHFADy4AZ2AdkIAwcA2WgDtwDz8A78PtNdBP9xDihJpYJM7FPyESYOCbKRJ24J56Jd/rCTDfTz4wzamaZMTP7jMyEmWOmzNSZe+aZeecvaDpNrxk1SrNojGbXiCZoDk3RVM2teTSv/sJKt9KvjCtqZVkxK/uKrISVY6Ws1JV75Vl51y9sdBv9xrihNpYNs7FvyEbYODbKRt24N56Nd/uCpbP0ltGiLIvFWHaLWILlsBRLtdyWx/LaLzg6R+8YHcqxOIxjd4gjOA5HcVTH7Xgcr/uC0Am9MApKWAQj7IIIQTiEIlThFh7hlS94Ok/vGT3Ks3iMZ/eIJ3gOT/FUz+15PK//QqSL9JExoiJLxET2iERC5IiUSI3ckSfyxi8kukSfGBMqsSRMYk9IIiSOREnUxJ14Em/6QqbL9JkxozJLxmT2jGRC5siUTM3cmSfz5i+cdCf9yXiiTpYTc7KfyEk4OU7KST25T56T9/zCRXfRX4wX6mK5MBf7hVyEi+OiXNSL++K5eK8vNLpG3xgbqrE0TGNvSCM0jkZp1MbdeBpv4w9hucmQU0mAqQAAAABJRU5ErkJggg==';
+ 
+ /// Chief (Main, working), Writer, Coder with a photo, and one group.
+-Map<String, Object?> sampleTeam({bool working = true, Map<String, Object?> questions = const {}}) {
+-  // Before any of today's messages whatever the clock says, so the list order
++Map<String, Object?> sampleTeam({bool working = true, Map<String, Object?> questions = const {}, DateTime? sampleAt}) {
++  // Before any sample messages whatever the clock says, so the list order
+   // (newest activity first) does not depend on when the test runs.
+-  final now = todayAt(0, 0).millisecondsSinceEpoch;
++  final now = todayAt(0, 0, sampleAt: sampleAt).millisecondsSinceEpoch;
+   return {
+     'revision': 7,
+     'mainBotIds': ['m1'],
+@@ -205,13 +208,13 @@ Map<String, Object?> sampleTeam({bool working = true, Map<String, Object?> quest
+     'readOnly': null,
+     // Kept so the live-only answer to a later read says the same.
+     'working': working,
+-    ...liveOf({'working': working}),
++    ...liveOf({'working': working}, sampleAt: sampleAt),
+   };
+ }
+ 
+-Map<String, Object?> liveOf(Map<String, Object?> data, {List<Object?> approvals = const []}) {
++Map<String, Object?> liveOf(Map<String, Object?> data, {List<Object?> approvals = const [], DateTime? sampleAt}) {
+   final working = data['working'] != false;
+-  final now = DateTime.now().millisecondsSinceEpoch;
++  final now = (sampleAt ?? DateTime.now()).millisecondsSinceEpoch;
+   return {
+     'revision': data['revision'] ?? 7,
+     'activity': working ? {'m1': 'tool'} : <String, Object?>{},
+@@ -227,8 +230,8 @@ Map<String, Object?> liveOf(Map<String, Object?> data, {List<Object?> approvals
+   };
+ }
+ 
+-List<Object?> sampleChat() {
+-  final base = todayAt(14, 2).millisecondsSinceEpoch;
++List<Object?> sampleChat({DateTime? sampleAt}) {
++  final base = todayAt(14, 2, sampleAt: sampleAt).millisecondsSinceEpoch;
+   return [
+     {'kind': 'user', 'text': '帮我看看发布会的准备进度', 'time': base},
+     {
+@@ -241,8 +244,8 @@ List<Object?> sampleChat() {
+   ];
+ }
+ 
+-List<Object?> sampleRoomItems() {
+-  final base = todayAt(15, 10).millisecondsSinceEpoch;
++List<Object?> sampleRoomItems({DateTime? sampleAt}) {
++  final base = todayAt(15, 10, sampleAt: sampleAt).millisecondsSinceEpoch;
+   return [
+     {'id': '1', 'kind': 'user', 'text': '周五的发布会，大家分一下工', 'time': base},
+     {
+@@ -298,9 +301,11 @@ Future<void> settle([int rounds = 6]) async {
+   }
+ }
+ 
+-/// Today at a fixed clock time: times in the goldens read the same every day.
+-DateTime todayAt(int hour, int minute) {
+-  final now = DateTime.now();
++/// At a fixed clock time on the sample day.
++final goldenSampleAt = DateTime(2020, 1, 15);
++
++DateTime todayAt(int hour, int minute, {DateTime? sampleAt}) {
++  final now = sampleAt ?? DateTime.now();
+   return DateTime(now.year, now.month, now.day, hour, minute);
+ }
+ 
+diff --git a/app/test/chat/artifact_card_test.dart b/app/test/chat/artifact_card_test.dart
+index e0b5e610..527fc586 100644
+--- a/app/test/chat/artifact_card_test.dart
++++ b/app/test/chat/artifact_card_test.dart
+@@ -10,6 +10,7 @@ import 'dart:io';
+ import 'package:dsh_app/state/artifact_files.dart';
+ import 'package:dsh_app/state/artifacts.dart';
+ import 'package:dsh_app/state/connection_state.dart';
++import 'package:dsh_app/state/hosts_state.dart';
+ import 'package:dsh_app/ui/chat/widgets/artifact_card.dart';
+ import 'package:dsh_app/ui/share/share_card.dart';
+ import 'package:dsh_app/ui/share/share_content.dart';
+@@ -84,7 +85,12 @@ const _zip = Artifact(path: '/root/workspace/素材.zip', origin: ArtifactOrigin
+ 
+ const _docx = Artifact(path: '/home/me/out/纪要.docx', origin: ArtifactOrigin.linked, turn: 1);
+ 
+-Widget _card(List<Artifact> files, {HostConnection? connection}) => testApp(
++class _LocalActiveHost extends ActiveHostController {
++  @override
++  HostRef build() => HostRef.local;
++}
++
++Widget _card(List<Artifact> files) => testApp(
+   Scaffold(
+     body: Padding(
+       padding: const EdgeInsets.all(16),
+@@ -94,7 +100,10 @@ Widget _card(List<Artifact> files, {HostConnection? connection}) => testApp(
+       ),
+     ),
+   ),
+-  overrides: [activeConnectionProvider.overrideWithValue(AsyncData<HostConnection?>(connection ?? fakeConnection))],
++  overrides: [
++    activeHostProvider.overrideWith(_LocalActiveHost.new),
++    activeConnectionProvider.overrideWithValue(const AsyncData<HostConnection?>(null)),
++  ],
+ );
+ 
+ Future<void> _menuAction(WidgetTester tester, String label, {int row = 0}) async {
+diff --git a/app/test/chat/artifact_download_race_test.dart b/app/test/chat/artifact_download_race_test.dart
+index ac1dd759..8dfab5fb 100644
+--- a/app/test/chat/artifact_download_race_test.dart
++++ b/app/test/chat/artifact_download_race_test.dart
+@@ -4,14 +4,43 @@ import 'dart:io';
+ import 'package:dsh_app/state/artifact_files.dart';
+ import 'package:dsh_app/state/artifacts.dart';
+ import 'package:dsh_app/state/connection_state.dart';
++import 'package:dsh_app/state/hosts_state.dart';
++import 'package:dsh_app/runtime/runtime_state.dart';
+ import 'package:dsh_client/dsh_client.dart';
+ import 'package:flutter/painting.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter/services.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ 
+ const _artifact = Artifact(path: '/home/me/a.png', origin: ArtifactOrigin.linked, turn: 1);
+ 
++class _FixedLocalHost extends ActiveHostController {
++  @override
++  HostRef build() => HostRef.local;
++}
++
++class _RuntimeBuildProbe extends LocalRuntimeController {
++  int buildCalls = 0;
++
++  @override
++  LocalRuntimeState build() {
++    buildCalls++;
++    return const LocalRuntimeState(loaded: true);
++  }
++}
++
+ class _Carrier extends DshCarrier {
+   String version = 'v1';
++  String absolutePath = _artifact.path;
++  bool failStat = false;
++  DshRemoteException? statFailure;
++  int? statHttpFailure;
++  bool immediateRead = false;
++  DshRemoteException? readFailure;
++  bool allowReadEndpoint = true;
++  int readCalls = 0;
++  int statCalls = 0;
++  List<int> apiBytes = [6, 6, 6, 6];
+   int? size = 4;
+   final requests = <Completer<RpcResult>>[];
+   final entered = List.generate(8, (_) => Completer<void>());
+@@ -21,12 +50,28 @@ class _Carrier extends DshCarrier {
+   @override
+   DshTracer? get tracer => null;
+ 
++  @override
++  bool allowsEndpoint(String endpoint) => endpoint != 'workspaceFiles/readBytes' || allowReadEndpoint;
++
+   @override
+   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
+     if (endpoint == 'workspaceFiles/stat') {
+-      return RpcOk({'absolutePath': _artifact.path, 'version': version, 'bytes': size});
++      statCalls++;
++      if (failStat) throw const DshTransportException('offline');
++      if (statHttpFailure case final status?) throw DshHttpException(status, 'endpoint unavailable');
++      if (statFailure case final failure?) return RpcError(failure);
++      return RpcOk({'absolutePath': absolutePath, 'version': version, 'bytes': size});
+     }
+     if (endpoint == 'workspaceFiles/readBytes') {
++      readCalls++;
++      if (readFailure case final failure?) return RpcError(failure);
++      if (immediateRead) {
++        final options = args['options'] as Map;
++        final range = options['range'] as Map;
++        final offset = range['offset'] as int;
++        final data = offset >= apiBytes.length ? <int>[] : apiBytes.sublist(offset);
++        return RpcOk({'data': data, 'bytes': apiBytes.length, 'eof': true});
++      }
+       final request = Completer<RpcResult>();
+       requests.add(request);
+       entered[requests.length - 1].complete();
+@@ -66,11 +111,55 @@ class _Rig {
+   late final files = forHost('host-a');
+ 
+   ArtifactFiles forHost(String host) => ArtifactFiles(
+-    connection: HostConnection(client: client, label: host, isLocal: false, hostId: host),
++    connection: HostConnection(client: client, label: host, isLocal: false, kind: HostKind.ssh, hostId: host),
++    channel: const FilesChannel(),
++    selectedHost: HostRef.ssh(host),
++    cacheRoot: () async => cache,
++  );
++
++  ArtifactFiles forLocal({String hostId = 'local', bool rootRuntime = false}) => ArtifactFiles(
++    connection: HostConnection(client: client, label: hostId, isLocal: true, hostId: hostId),
+     channel: const FilesChannel(),
++    selectedHost: HostRef.local,
++    rootRuntime: rootRuntime,
+     cacheRoot: () async => cache,
+   );
+ 
++  ArtifactFiles forOfflineLocal() => ArtifactFiles(
++    connection: null,
++    channel: const FilesChannel(),
++    selectedHost: HostRef.local,
++    rootRuntime: true,
++    cacheRoot: () async => cache,
++  );
++
++  int resolveCalls = 0;
++  Completer<void>? resolverEntered;
++  Completer<void>? resolverRelease;
++  List<int> localBytes = [8, 8, 8, 8];
++  String? nativePathOverride;
++  bool nativeMissing = false;
++
++  Future<void> installNativeResolver() async {
++    const channel = MethodChannel('dsh/files');
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
++      if (call.method != 'resolveGuest') return null;
++      resolveCalls++;
++      if (nativePathOverride case final path?) return path;
++      if (nativeMissing) return null;
++      final callIndex = resolveCalls;
++      if (resolverEntered != null && callIndex == 2) resolverEntered!.complete();
++      if (resolverRelease != null) await resolverRelease!.future;
++      final directory = Directory('${cache.path}/artifacts');
++      await directory.create(recursive: true);
++      final file = File('${directory.path}/guest-artifact-$callIndex.tmp');
++      await file.writeAsBytes(localBytes);
++      return file.path;
++    });
++  }
++
++  Future<int> cachedFileCount() async => cache.list(recursive: true).where((entry) => entry is File).length;
++
+   Future<void> noStagingLeft() async {
+     final staging = await cache
+         .list(recursive: true)
+@@ -90,10 +179,327 @@ void main() {
+     rig = _Rig(await Directory.systemTemp.createTemp('artifact-download-test-'));
+   });
+   tearDown(() async {
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
++      const MethodChannel('dsh/files'),
++      null,
++    );
+     await rig.client.close();
+     await rig.cache.delete(recursive: true);
+   });
+ 
++  test('selected local host resolves natively without a DSH connection', () async {
++    await rig.installNativeResolver();
++    final ordinary = File('${rig.cache.path}/offline.png');
++    await ordinary.writeAsBytes([5, 5, 5, 5]);
++    rig.nativePathOverride = ordinary.path;
++    final local = rig.forOfflineLocal();
++
++    expect(local.isLocal, isTrue);
++    expect(local.canFetch, isTrue);
++    final resolved = await local.materialize('s1', _artifact);
++    expect(resolved.path, ordinary.path);
++    expect(rig.carrier.statCalls, 0);
++    expect(rig.carrier.readCalls, 0);
++  });
++
++  test('the provider factory resolves a local Native file without runtime events', () async {
++    const channel = MethodChannel('test/dsh/files-provider');
++    final ordinary = File('${rig.cache.path}/provider-native.png');
++    await ordinary.writeAsBytes([5, 5, 5, 5]);
++    var resolveCalls = 0;
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
++      if (call.method != 'resolveGuest') return null;
++      resolveCalls++;
++      return ordinary.path;
++    });
++    final runtimeProbe = _RuntimeBuildProbe();
++    final container = ProviderContainer(
++      overrides: [
++        activeHostProvider.overrideWith(_FixedLocalHost.new),
++        activeConnectionProvider.overrideWithValue(const AsyncData<HostConnection?>(null)),
++        filesChannelProvider.overrideWithValue(FilesChannel(channel)),
++        localRuntimeProvider.overrideWith(() => runtimeProbe),
++      ],
++    );
++    try {
++      final files = container.read(artifactFilesProvider);
++      expect(files.isLocal, isTrue);
++      expect(files.canFetch, isTrue);
++      final resolved = await files.materialize('s1', _artifact);
++      expect(resolved.path, ordinary.path);
++      expect(await resolved.readAsBytes(), [5, 5, 5, 5]);
++      expect(resolveCalls, 1);
++      expect(runtimeProbe.buildCalls, 0);
++    } finally {
++      container.dispose();
++      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
++    }
++  });
++
++  test('a disconnected remote host does not resolve through the local channel', () async {
++    await rig.installNativeResolver();
++    final remote = ArtifactFiles(
++      connection: null,
++      selectedHost: const HostRef.ssh('host-a'),
++      channel: const FilesChannel(),
++      cacheRoot: () async => rig.cache,
++    );
++
++    expect(remote.canFetch, isFalse);
++    await expectLater(
++      remote.materialize('s1', _artifact),
++      throwsA(isA<ArtifactError>().having((error) => error.code, 'code', 'offline')),
++    );
++    expect(rig.resolveCalls, 0);
++  });
++
++  test('a removed remote host cannot use the temporary local connection', () async {
++    await rig.installNativeResolver();
++    final underlay = File('${rig.cache.path}/local-only.png');
++    await underlay.writeAsBytes([1, 1, 1, 1]);
++    rig.nativePathOverride = underlay.path;
++    rig.carrier.immediateRead = true;
++    rig.carrier.apiBytes = [9, 9, 9, 9];
++    final transitional = ArtifactFiles(
++      connection: HostConnection(client: rig.client, label: 'This phone', isLocal: true),
++      selectedHost: const HostRef.ssh('host-a'),
++      rootRuntime: true,
++      channel: const FilesChannel(),
++      cacheRoot: () async => rig.cache,
++    );
++
++    expect(transitional.isLocal, isFalse);
++    expect(transitional.canFetch, isFalse);
++    await expectLater(
++      transitional.materialize('s1', _artifact),
++      throwsA(isA<ArtifactError>().having((error) => error.code, 'code', 'offline')),
++    );
++    expect(rig.resolveCalls, 0);
++    expect(rig.carrier.statCalls, 0);
++    expect(rig.carrier.readCalls, 0);
++  });
++
++  test('local Root export is reused until its stat version changes', () async {
++    await rig.installNativeResolver();
++    final local = rig.forLocal();
++    final first = await local.materialize('s1', _artifact);
++    for (var index = 0; index < 9; index++) {
++      expect((await local.materialize('s1', _artifact)).path, first.path);
++    }
++    expect(rig.resolveCalls, 1);
++    expect(await first.readAsBytes(), [8, 8, 8, 8]);
++    expect(await rig.cachedFileCount(), 1);
++
++    rig.carrier.version = 'v2';
++    rig.localBytes = [2, 2, 2, 2];
++    final refreshed = await local.materialize('s1', _artifact);
++    expect(refreshed.path, isNot(first.path));
++    expect(await refreshed.readAsBytes(), [2, 2, 2, 2]);
++    expect(rig.resolveCalls, 2);
++    expect(await rig.cachedFileCount(), 2);
++    await rig.noStagingLeft();
++  });
++
++  test('a bind-covered target exports guest bytes instead of rootfs underlay bytes', () async {
++    await rig.installNativeResolver();
++    final underlay = File('${rig.cache.path}/underlay.txt');
++    await underlay.writeAsBytes([1, 1, 1, 1]);
++    rig.nativePathOverride = underlay.path;
++    rig.carrier.immediateRead = true;
++    rig.carrier.apiBytes = [9, 9, 9, 9];
++
++    final local = rig.forLocal(rootRuntime: true);
++    final resolved = await local.materialize('s1', _artifact);
++    expect(await resolved.readAsBytes(), [9, 9, 9, 9]);
++    final cached = await local.materialize('s1', _artifact);
++    expect(cached.path, resolved.path);
++    expect(rig.carrier.readCalls, 1);
++
++    rig.carrier.version = 'v2';
++    rig.carrier.apiBytes = [2, 2, 2, 2];
++    final refreshed = await local.materialize('s1', _artifact);
++    expect(refreshed.path, resolved.path);
++    expect(await refreshed.readAsBytes(), [2, 2, 2, 2]);
++    expect(rig.carrier.readCalls, 2);
++    expect(rig.resolveCalls, 0);
++    await rig.noStagingLeft();
++  });
++
++  test('mount-only bytes fall back to DSH, reuse one version, and refresh', () async {
++    await rig.installNativeResolver();
++    rig.nativeMissing = true;
++    rig.carrier.immediateRead = true;
++    rig.carrier.apiBytes = [7, 7, 7, 7];
++    final local = rig.forLocal();
++
++    final first = await local.materialize('s1', _artifact);
++    expect(await first.readAsBytes(), [7, 7, 7, 7]);
++    final cached = await local.materialize('s1', _artifact);
++    expect(cached.path, first.path);
++    expect(rig.carrier.readCalls, 1);
++
++    rig.carrier.version = 'v2';
++    rig.carrier.apiBytes = [2, 2, 2, 2];
++    final refreshed = await local.materialize('s1', _artifact);
++    expect(await refreshed.readAsBytes(), [2, 2, 2, 2]);
++    expect(refreshed.path, first.path);
++    expect(rig.carrier.readCalls, 2);
++    expect(rig.resolveCalls, 3);
++    await rig.noStagingLeft();
++  });
++
++  test('overlapping Root API reads publish one versioned file without staging leaks', () async {
++    await rig.installNativeResolver();
++    rig.nativeMissing = true;
++    final local = rig.forLocal(rootRuntime: true);
++    final first = local.materialize('s1', _artifact);
++    await rig.carrier.entered[0].future;
++    final second = local.materialize('s1', _artifact);
++    await rig.carrier.entered[1].future;
++    rig.carrier.succeed(0, bytes: [9, 9, 9, 9]);
++    rig.carrier.succeed(1, bytes: [9, 9, 9, 9]);
++
++    final files = await Future.wait([first, second]);
++    expect(files[0].path, files[1].path);
++    expect(await files[0].readAsBytes(), [9, 9, 9, 9]);
++    expect(rig.carrier.requests.length, 2);
++    expect(rig.resolveCalls, 0);
++    await rig.noStagingLeft();
++  });
++
++  test('ordinary native paths are returned without moving or caching', () async {
++    await rig.installNativeResolver();
++    final ordinary = File('${rig.cache.path}/ordinary.png');
++    await ordinary.writeAsBytes([4, 4, 4, 4]);
++    rig.nativePathOverride = ordinary.path;
++
++    final resolved = await rig.forLocal().materialize('s1', _artifact);
++    expect(resolved.path, ordinary.path);
++    expect(await resolved.readAsBytes(), [4, 4, 4, 4]);
++    expect(await Directory('${rig.cache.path}/artifacts').exists(), isFalse);
++    expect(rig.carrier.readCalls, 0);
++    expect(rig.resolveCalls, 1);
++  });
++
++  test('local cache separates host, session, and resolved path sources', () async {
++    await rig.installNativeResolver();
++    final first = await rig.forLocal(hostId: 'host-a').materialize('s1', _artifact);
++    final otherHost = await rig.forLocal(hostId: 'host-b').materialize('s1', _artifact);
++    final otherSession = await rig.forLocal(hostId: 'host-a').materialize('s2', _artifact);
++    rig.carrier.absolutePath = '/home/me/other.png';
++    final otherPath = await rig.forLocal(hostId: 'host-a').materialize('s1', _artifact);
++    expect({first.path, otherHost.path, otherSession.path, otherPath.path}.length, 4);
++    expect(await rig.cachedFileCount(), 4);
++    expect(rig.resolveCalls, 4);
++  });
++
++  test('overlapping local resolves publish one target and clean native staging', () async {
++    await rig.installNativeResolver();
++    rig.resolverEntered = Completer<void>();
++    rig.resolverRelease = Completer<void>();
++    final local = rig.forLocal();
++    final first = local.materialize('s1', _artifact);
++    final second = local.materialize('s1', _artifact);
++    await rig.resolverEntered!.future;
++    rig.resolverRelease!.complete();
++    final files = await Future.wait([first, second]);
++    expect(files[0].path, files[1].path);
++    expect(await files[0].readAsBytes(), [8, 8, 8, 8]);
++    expect(rig.resolveCalls, 2);
++    expect(await rig.cachedFileCount(), 1);
++    await rig.noStagingLeft();
++  });
++
++  test('failed cache publication removes the native Root temp file', () async {
++    await rig.installNativeResolver();
++    final local = rig.forLocal();
++    final cached = await local.materialize('s1', _artifact);
++    final targetDirectory = cached.parent;
++    await targetDirectory.delete(recursive: true);
++    await File(targetDirectory.path).writeAsString('blocked');
++
++    await expectLater(local.materialize('s1', _artifact), throwsA(isA<FileSystemException>()));
++    final remaining = await Directory('${rig.cache.path}/artifacts').list().toList();
++    expect(remaining.where((entry) => entry.path.split('/').last.startsWith('guest-artifact-')), isEmpty);
++  });
++
++  test('native missing with stat not-found preserves the missing error', () async {
++    await rig.installNativeResolver();
++    rig.nativeMissing = true;
++    rig.carrier.statFailure = const DshRemoteException('workspace-file/not-found', 'missing');
++    await expectLater(
++      rig.forLocal(rootRuntime: true).materialize('s1', _artifact),
++      throwsA(isA<DshRemoteException>().having((error) => error.code, 'code', 'workspace-file/not-found')),
++    );
++    expect(rig.carrier.readCalls, 0);
++    expect(rig.resolveCalls, 0);
++  });
++
++  test('native missing without a read endpoint remains unsupported', () async {
++    await rig.installNativeResolver();
++    rig.nativeMissing = true;
++    rig.carrier.allowReadEndpoint = false;
++    await expectLater(
++      rig.forLocal().materialize('s1', _artifact),
++      throwsA(isA<ArtifactError>().having((error) => error.code, 'code', 'unsupported')),
++    );
++    expect(rig.carrier.readCalls, 0);
++  });
++
++  test('Root runtime uses Native when the byte endpoint is unavailable', () async {
++    await rig.installNativeResolver();
++    final ordinary = File('${rig.cache.path}/ordinary.png');
++    await ordinary.writeAsBytes([4, 4, 4, 4]);
++    rig.nativePathOverride = ordinary.path;
++    rig.carrier.allowReadEndpoint = false;
++
++    final resolved = await rig.forLocal(rootRuntime: true).materialize('s1', _artifact);
++    expect(await resolved.readAsBytes(), [4, 4, 4, 4]);
++    expect(rig.carrier.statCalls, 0);
++    expect(rig.carrier.readCalls, 0);
++    expect(rig.resolveCalls, 1);
++  });
++
++  test('Root runtime uses Native when the stat endpoint is absent', () async {
++    await rig.installNativeResolver();
++    final ordinary = File('${rig.cache.path}/ordinary.png');
++    await ordinary.writeAsBytes([4, 4, 4, 4]);
++    rig.nativePathOverride = ordinary.path;
++    rig.carrier.statHttpFailure = 404;
++
++    final resolved = await rig.forLocal(rootRuntime: true).materialize('s1', _artifact);
++    expect(await resolved.readAsBytes(), [4, 4, 4, 4]);
++    expect(rig.carrier.statCalls, 1);
++    expect(rig.carrier.readCalls, 0);
++    expect(rig.resolveCalls, 1);
++  });
++
++  test('native missing with an explicit API refusal preserves that error', () async {
++    await rig.installNativeResolver();
++    rig.nativeMissing = true;
++    rig.carrier.immediateRead = true;
++    rig.carrier.readFailure = const DshRemoteException('workspace-file/not-allowed', 'refused');
++    await expectLater(
++      rig.forLocal(rootRuntime: true).materialize('s1', _artifact),
++      throwsA(isA<DshRemoteException>().having((error) => error.code, 'code', 'workspace-file/not-allowed')),
++    );
++    expect(rig.carrier.readCalls, 1);
++    expect(rig.resolveCalls, 0);
++  });
++
++  test('local stat failure preserves native resolution and does not trust old versions', () async {
++    await rig.installNativeResolver();
++    final local = rig.forLocal(rootRuntime: true);
++    final cached = await rig.forLocal().materialize('s1', _artifact);
++    rig.carrier.failStat = true;
++    rig.localBytes = [3, 3, 3, 3];
++    final fallback = await local.materialize('s1', _artifact);
++    expect(await cached.readAsBytes(), [8, 8, 8, 8]);
++    expect(await fallback.readAsBytes(), [3, 3, 3, 3]);
++    expect(fallback.path, isNot(cached.path));
++    expect(rig.resolveCalls, 2);
++  });
++
+   for (final thumbnailFirst in [true, false]) {
+     test('thumbnail and preview both finish, thumbnailFirst=$thumbnailFirst', () async {
+       final progress = <double?>[];
+diff --git a/app/test/chat/artifact_golden_test.dart b/app/test/chat/artifact_golden_test.dart
+index 0cd0cb4d..8bb120a5 100644
+--- a/app/test/chat/artifact_golden_test.dart
++++ b/app/test/chat/artifact_golden_test.dart
+@@ -13,6 +13,7 @@ import 'package:dsh_app/ui/chat/widgets/artifact_card.dart';
+ import 'package:dsh_app/ui/session/session_artifacts.dart';
+ import 'package:dsh_app/ui/theme/theme.dart';
+ import 'package:dsh_app/state/connection_state.dart';
++import 'package:dsh_app/state/hosts_state.dart';
+ import 'package:dsh_client/dsh_client.dart';
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+@@ -22,6 +23,11 @@ import 'package:flutter_test/flutter_test.dart';
+ import '../files/support/memory_workspace.dart';
+ import 'support/harness.dart';
+ 
++class _OfficeHost extends ActiveHostController {
++  @override
++  HostRef build() => const HostRef.ssh('office-host');
++}
++
+ const _ws = '/root/workspace';
+ 
+ final _delivered = TurnArtifacts(
+@@ -253,7 +259,13 @@ void main() {
+ 
+     testWidgets('Office conversion wait ($suffix)', (tester) async {
+       usePhoneView(tester);
+-      final remote = HostConnection(client: DshClient.withCarrier(_NeverCarrier()), label: '工作站', isLocal: false);
++      final remote = HostConnection(
++        client: DshClient.withCarrier(_NeverCarrier()),
++        label: '工作站',
++        isLocal: false,
++        kind: HostKind.ssh,
++        hostId: 'office-host',
++      );
+       await tester.pumpWidget(
+         testApp(
+           const ArtifactPreviewPage(
+@@ -261,7 +273,10 @@ void main() {
+             artifact: Artifact(path: '/home/me/out/review-deck.pptx', origin: ArtifactOrigin.delivered, turn: 1),
+           ),
+           brightness: brightness,
+-          overrides: [activeConnectionProvider.overrideWithValue(AsyncData<HostConnection?>(remote))],
++          overrides: [
++            activeHostProvider.overrideWith(_OfficeHost.new),
++            activeConnectionProvider.overrideWithValue(AsyncData<HostConnection?>(remote)),
++          ],
+         ),
+       );
+       await pumpFrames(tester, 6);

@@ -1,0 +1,517 @@
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
+index 616c36f..c5da2ef 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
+@@ -100,16 +100,25 @@ object GuestSetup {
+         phoneControl: Boolean = false,
+         visualReplies: Boolean = true,
+         directEngine: Boolean = false,
++        rootRuntime: Boolean = false,
+     ) {
+         try {
+             val file = File(rootfs, "root/.dsh/AGENTS.md")
+             if (file.exists() && !file.readText().startsWith(AGENTS_MARKER)) return
+-            val environment = if (directEngine) {
+-                // l10n:keep agent prompt
+-                AGENTS_MD.replace("Ubuntu 24.04 环境里（proot，免 Root）", "Ubuntu 24.04 运行环境里（引擎直接启动，bash/git/python/apt 工具仍经 proot）")
+-                    .replace("`/root/workspace`", "`${rootfs.canonicalPath}/root/workspace`") +
+-                    "\n- 文件工具、会话目录、@ 引用、AGENTS 和 skills 使用同一个完整绝对路径；该路径在 shell 内也同名可见。旧的 `/root` 路径仍可用于文件工具。shell 的输出不改写，不要删除路径的前缀。\n"
+-            } else AGENTS_MD
++            val environment = when {
++                rootRuntime -> {
++                    // l10n:keep agent prompt
++                    AGENTS_MD.replace("Ubuntu 24.04 环境里（proot，免 Root）", "Ubuntu 24.04 chroot 环境里，引擎和它启动的 bash / git / python / apt 都以真实 root（UID 0）运行")
++                        .replace("这里没有可用的沙箱后端（bubblewrap / Landlock 都不可用），`workspace-write` 沙箱模式一定会被拒绝。", "本环境的沙箱后端（bubblewrap / Landlock）未经验证，`workspace-write` 沙箱模式不保证可用。")
++                }
++                directEngine -> {
++                    // l10n:keep agent prompt
++                    AGENTS_MD.replace("Ubuntu 24.04 环境里（proot，免 Root）", "Ubuntu 24.04 运行环境里（引擎直接启动，bash/git/python/apt 工具仍经 proot）")
++                        .replace("`/root/workspace`", "`${rootfs.canonicalPath}/root/workspace`") +
++                        "\n- 文件工具、会话目录、@ 引用、AGENTS 和 skills 使用同一个完整绝对路径；该路径在 shell 内也同名可见。旧的 `/root` 路径仍可用于文件工具。shell 的输出不改写，不要删除路径的前缀。\n"
++                }
++                else -> AGENTS_MD
++            }
+             val text = environment.replace(
+                 "{STORAGE_LINE}",
+                 if (phoneStorage) {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneStorage.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneStorage.kt
+index c3c1c21..33b64d0 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneStorage.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneStorage.kt
+@@ -45,18 +45,24 @@ object PhoneStorage {
+         return listOf("${hostRoot()}:$GUEST_PATH", "/storage")
+     }
+ 
+-    /** `/root/手机存储` → `/sdcard` inside the rootfs, present only while the mode is on. */
+-    fun syncShortcut(rootfs: java.io.File, enabled: Boolean) {
++    /** `/root/手机存储` → `/sdcard` inside the rootfs, present only while the mode is on.
++     * False when the state could not be enforced (a root-owned home, for instance). */
++    fun syncShortcut(rootfs: java.io.File, enabled: Boolean): Boolean {
+         // l10n:keep guest filesystem path
+         val link = java.io.File(rootfs, "root/手机存储")
+-        try {
++        val present = try {
+             android.system.Os.lstat(link.path)
+-            if (!enabled) link.delete()
+-            return
++            true
+         } catch (_: Exception) {
+             // absent
++            false
+         }
+-        if (enabled) runCatching { android.system.Os.symlink(GUEST_PATH, link.path) }
++        if (present) {
++            if (!enabled) return link.delete()
++            return true
++        }
++        if (!enabled) return true
++        return runCatching { android.system.Os.symlink(GUEST_PATH, link.path) }.isSuccess
+     }
+ 
+     /** Opens the system "All files access" page for this app (Android 11+). */
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+index 551b4fa..1bf7a84 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+@@ -1,5 +1,6 @@
+ package io.github.ccch1mneyyy.dsh_app.runtime
+ 
++import io.github.ccch1mneyyy.dsh_app.BuildConfig
+ import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
+ import io.github.ccch1mneyyy.dsh_app.R
+ import android.content.Context
+@@ -49,7 +50,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+ 
+     val manifest: RuntimeManifest by lazy { RuntimeManifest.load(app) }
+-    private val installer by lazy { RuntimeInstaller(app, manifest, ::note) }
++    private val installer by lazy { RuntimeInstaller(app, manifest, ::note, rootRuntime = BuildConfig.ROOT_RUNTIME) }
+     @Volatile private var process: DshProcess? = null
+     @Volatile private var lastLaunch: LaunchDiagnostics? = null
+     /** The start in progress is turning PRoot's fake hard links into real files (see [L2sMigration]). */
+@@ -155,7 +156,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         failedRuntime = prefs.getString(K_DIRECT_FAILED, null),
+         runtime = runCatching { manifest.runtimeVersion }.getOrNull(),
+     )
+-    private fun directEngineAvailable(): Boolean = runCatching {
++    // Root builds launch through the root backend only: Direct never applies, and with it the
++    // launch-failure fallback back to PRoot is unreachable (SafePolicy.directLaunchFailed).
++    private fun directEngineAvailable(): Boolean = !BuildConfig.ROOT_RUNTIME && runCatching {
+         manifest.raw.optJSONObject("directEngine")?.optInt("schema") == 2
+     }.getOrDefault(false)
+ 
+@@ -309,7 +312,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+             try {
+                 noteDns(GuestSetup.writeResolvConf(app, installer.rootfs), DnsConfigSource.START)
+                 val storage = pendingPhoneStorage && PhoneStorage.isGranted(app) && PhoneStorage.binds().isNotEmpty()
+-                PhoneStorage.syncShortcut(installer.rootfs, storage)
++                if (!PhoneStorage.syncShortcut(installer.rootfs, storage)) {
++                    log("[dsh-app] could not ${if (storage) "create" else "remove"} the phone storage shortcut in the guest home; the directory may be root-owned", "system")
++                }
+                 // Phone control: bridge up and guest files written before DSH starts; off in safe mode.
+                 val phone = PhoneControl.get(app).prepareLaunch(installer.rootfs, safe) { log(it, "system") }
+                 if (!safe && !SessionSearchGuest.writeFiles(installer.rootfs)) {
+@@ -350,7 +355,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+                 timeline.spawned()
+                 val direct = directEngine()
+                 p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed) { actualDirect ->
+-                    GuestSetup.writeAgentsMd(installer.rootfs, storage, phone, pendingVisualReplies, actualDirect)
++                    GuestSetup.writeAgentsMd(installer.rootfs, storage, phone, pendingVisualReplies, actualDirect, BuildConfig.ROOT_RUNTIME)
+                 }
+                 if (phone) PhoneControl.get(app).launched(p.phoneMounted)
+             } catch (e: Throwable) {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
+index 0fd769b..f184857 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
+@@ -31,6 +31,8 @@ class RuntimeInstaller(
+     private val manifest: RuntimeManifest,
+     private val onLog: (String) -> Unit,
+     private val sync: () -> Unit = ::syncFilesystems,
++    /** Root builds refuse deletes that cannot be proven mount-free (notes/root-backend-interface.md). */
++    private val rootRuntime: Boolean = false,
+ ) {
+     val baseDir = File(context.filesDir, "runtime")
+     val rootfs = File(baseDir, "rootfs")
+@@ -51,9 +53,11 @@ class RuntimeInstaller(
+      */
+     fun install(dropKept: Boolean = false, onProgress: (Long, Long) -> Unit) {
+         // A reset killed halfway finishes first, so what it keeps is in runtime-keep for the restore.
+-        settleReset(retiredDir, keepDir, dropKept)
++        val mounts = MountGuard.read(strict = rootRuntime)
++        settleReset(retiredDir, keepDir, dropKept, mounts)
+         baseDir.mkdirs()
+-        staging.deleteRecursivelySafely()
++        // staging is a fresh tree that was never a chroot target: it deletes without host-view proof.
++        staging.deleteRecursivelySafely(mounts, allowWithoutHostProof = true)
+         checkFreeSpace()
+         staging.mkdirs()
+ 
+@@ -77,7 +81,7 @@ class RuntimeInstaller(
+             val actual = digest.digest().joinToString("") { "%02x".format(it) }
+             val expected = manifest.rootfsSha256
+             if (expected != null && !expected.equals(actual, ignoreCase = true)) {
+-                staging.deleteRecursivelySafely()
++                staging.deleteRecursivelySafely(mounts, allowWithoutHostProof = true)
+                 throw IllegalStateException(AppStrings.get(context, R.string.service_package_checksum_failed))
+             }
+         }
+@@ -98,7 +102,7 @@ class RuntimeInstaller(
+ 
+         timed("activate") {
+             activateRootfs(baseDir, manifest.runtimeVersion, keepDir, dropKept,
+-                sync = { timed("sync") { sync() } })
++                sync = { timed("sync") { sync() } }, mounts = mounts)
+         }
+     }
+ 
+@@ -122,7 +126,7 @@ class RuntimeInstaller(
+ 
+     /** Deletes the runtime; [keep] (paths under the rootfs) waits in runtime-keep for the next install. */
+     fun reset(keep: List<String>) {
+-        retireRuntime(baseDir, retiredDir, keepDir, keep)
++        retireRuntime(baseDir, retiredDir, keepDir, keep, MountGuard.read(strict = rootRuntime))
+     }
+ 
+     private fun assetLength(path: String): Long = try {
+@@ -132,8 +136,151 @@ class RuntimeInstaller(
+     }
+ }
+ 
+-/** Recursive delete that removes symlinks without following them and copes with read-only dirs. */
+-internal fun File.deleteRecursivelySafely() {
++/** One line of /proc/*/mountinfo: the mount point (field 5) plus its peer-group markers. */
++internal data class MountEntry(val mountPoint: String, val shared: Boolean = false, val master: Boolean = false)
++
++/** Parses /proc/*/mountinfo by field; the regex-free field split the mount-leak review called for. */
++internal object MountInfo {
++    private val ESCAPES = mapOf("040" to " ", "011" to "\t", "012" to "\n", "134" to "\\")
++
++    /** [text] is the raw mountinfo; malformed lines are skipped. */
++    fun parse(text: String): List<MountEntry> = text.lines().mapNotNull { line ->
++        val fields = splitFields(line)
++        if (fields.size < 5) return@mapNotNull null
++        val optional = fields.drop(6).takeWhile { it != "-" }
++        MountEntry(
++            mountPoint = decode(fields[4]),
++            shared = optional.any { it.startsWith("shared:") },
++            master = optional.any { it.startsWith("master:") },
++        )
++    }
++
++    /** Mounts at [tree] itself or below it, compared on whole path components. */
++    fun under(mounts: List<MountEntry>, tree: String): List<MountEntry> {
++        val base = tree.trimEnd('/').ifEmpty { "/" }
++        if (base == "/") return mounts.toList()
++        val prefix = "$base/"
++        return mounts.filter { it.mountPoint == base || it.mountPoint.startsWith(prefix) }
++    }
++
++    /** Splits on unescaped spaces; `\\040` keeps a literal space inside one field. */
++    private fun splitFields(line: String): List<String> {
++        val fields = mutableListOf<String>()
++        val current = StringBuilder()
++        var escaped = false
++        for (c in line) {
++            when {
++                c == '\\' -> {
++                    escaped = true
++                    current.append(c)
++                }
++                c == ' ' && !escaped -> {
++                    fields += current.toString()
++                    current.clear()
++                }
++                else -> {
++                    if (c != ' ') escaped = false
++                    current.append(c)
++                }
++            }
++        }
++        if (current.isNotEmpty()) fields += current.toString()
++        return fields
++    }
++
++    /** Decodes the kernel's octal escapes (`\040` space, `\011` tab, `\012` newline, `\134` backslash). */
++    private fun decode(field: String): String {
++        if (!field.contains('\\')) return field
++        val out = StringBuilder(field.length)
++        var i = 0
++        while (i < field.length) {
++            val c = field[i]
++            if (c == '\\' && i + 4 <= field.length) {
++                val code = field.substring(i + 1, i + 4)
++                ESCAPES[code]?.let {
++                    out.append(it)
++                    i += 4
++                    continue
++                }
++            }
++            out.append(c)
++            i++
++        }
++        return out.toString()
++    }
++}
++
++/**
++ * The mount tables a delete must respect: this process's view plus the host's own
++ * (`/proc/1/mountinfo`). A null list is a view that could not be read; root builds refuse
++ * to delete environment trees until the root backend provides an authoritative check
++ * (notes/root-backend-interface.md), so a leaked mount can never be rm -rf'd through.
++ */
++internal class MountGuard(
++    private val self: List<MountEntry>?,
++    private val host: List<MountEntry>?,
++    private val strict: Boolean,
++) {
++    constructor(self: List<MountEntry>?, host: List<MountEntry>?) : this(self, host, false)
++
++    val hostVisible: Boolean get() = host != null
++
++    /** Throws when [tree] holds live mounts in any readable view, or — in strict builds — when no view can rule them out. */
++    fun assertDeletable(tree: File, allowWithoutHostProof: Boolean = false) {
++        val blockers = MountInfo.under(self.orEmpty() + host.orEmpty(), tree.absolutePath)
++        if (blockers.isNotEmpty()) {
++            throw IllegalStateException(
++                "refusing to delete ${tree.path}: " +
++                    blockers.joinToString { "${it.mountPoint} is mounted there${if (it.shared || it.master) " (shared)" else ""}" } +
++                    "; a recursive delete would cross live mounts (notes/probes/incident-root-cause.md)",
++            )
++        }
++        if (strict && !hostVisible && !allowWithoutHostProof) {
++            throw IllegalStateException(
++                "refusing to delete ${tree.path}: the host mount table (/proc/1/mountinfo) is not readable, " +
++                    "so mounts under it cannot be ruled out; the root backend must provide this check (notes/root-backend-interface.md)",
++            )
++        }
++    }
++
++    companion object {
++        fun read(
++            strict: Boolean,
++            selfPath: String = "/proc/self/mountinfo",
++            hostPath: String = "/proc/1/mountinfo",
++        ): MountGuard = MountGuard(readMounts(selfPath), readMounts(hostPath), strict)
++
++        private fun readMounts(path: String): List<MountEntry>? = try {
++            MountInfo.parse(File(path).readText())
++        } catch (_: Exception) {
++            null
++        }
++    }
++}
++
++/**
++ * Recursive delete that removes symlinks without following them and copes with read-only dirs.
++ * With [mounts], a tree that could hold mounts: refuses up front when any view shows a mount
++ * under it, and in strict (root) builds verifies nothing was left behind afterwards.
++ */
++internal fun File.deleteRecursivelySafely(mounts: MountGuard? = null, allowWithoutHostProof: Boolean = false) {
++    if (mounts == null) {
++        deleteRecursivelyLenient()
++        return
++    }
++    // A mount keeps its directory alive, so a missing tree has nothing mounted under it.
++    if (!present()) return
++    mounts.assertDeletable(this, allowWithoutHostProof)
++    deleteRecursivelyLenient()
++    if (mounts.strict && present()) {
++        throw IllegalStateException(
++            "could not delete $path completely; what remains is likely root-owned and needs the root-side " +
++                "file interface (notes/root-backend-interface.md)",
++        )
++    }
++}
++
++private fun File.deleteRecursivelyLenient() {
+     if (isSymlink()) {
+         delete()
+         return
+@@ -141,7 +288,7 @@ internal fun File.deleteRecursivelySafely() {
+     if (isDirectory) {
+         if (!canWrite()) runCatching { android.system.Os.chmod(path, 0x1C0) } // 0700
+         if (!canWrite()) setWritable(true) // no android.system off the device (JVM tests)
+-        listFiles()?.forEach { it.deleteRecursivelySafely() }
++        listFiles()?.forEach { it.deleteRecursivelyLenient() }
+     }
+     delete()
+ }
+@@ -168,6 +315,7 @@ internal fun activateRootfs(
+     dropKept: Boolean = false,
+     sync: () -> Unit,
+     syncDirectory: (File) -> Unit = ::syncDirectory,
++    mounts: MountGuard? = null,
+ ) {
+     val rootfs = File(base, "rootfs")
+     val staging = File(base, "staging")
+@@ -183,22 +331,23 @@ internal fun activateRootfs(
+     if (!carry.exists() && home.isDirectory && !home.renameTo(carry)) {
+         throw IllegalStateException("could not keep the user's home")
+     }
+-    retired.deleteRecursivelySafely()
+-    if (rootfs.exists() && !rootfs.renameTo(retired)) rootfs.deleteRecursivelySafely()
++    retired.deleteRecursivelySafely(mounts)
++    if (rootfs.exists() && !rootfs.renameTo(retired)) rootfs.deleteRecursivelySafely(mounts)
+     if (!staging.renameTo(rootfs)) throw IllegalStateException("could not activate rootfs")
+     if (carry.exists()) {
+-        home.deleteRecursivelySafely()
++        // The fresh home out of staging was never a chroot target: it deletes without host-view proof.
++        home.deleteRecursivelySafely(mounts, allowWithoutHostProof = true)
+         if (!carry.renameTo(home)) throw IllegalStateException("could not restore the user's home")
+     }
+     listOf("root", "root/workspace", "tmp", "dev", "proc", "sys").forEach { File(rootfs, it).mkdirs() }
+     File(rootfs, "tmp").setWritable(true, false)
+     // Before the version: until everything kept is back, the runtime reads as not installed.
+-    if (keep != null) restoreKept(keep, rootfs, dropKept)
++    if (keep != null) restoreKept(keep, rootfs, dropKept, mounts)
+     // Everything the marker vouches for is on disk before it says ready. A marker torn by a
+     // power cut doesn't match the version, so the next start just installs again.
+     sync()
+     versionFile.writeText(version)
+-    retired.deleteRecursivelySafely()
++    retired.deleteRecursivelySafely(mounts)
+ }
+ 
+ internal fun syncDirectory(directory: File) {
+@@ -230,17 +379,16 @@ private const val KEEP_LIST = "reset.keep"
+  */
+ class KeepFailed(rel: String) : IllegalStateException("keep: could not move $rel")
+ 
+-/**
+- * Deletes [base] but keeps [paths] of its rootfs in [keep]. The runtime is first renamed to [retired]
++/** Deletes [base] but keeps [paths] of its rootfs in [keep]. The runtime is first renamed to [retired]
+  * in one step, so from then on it reads as not installed, and the list of paths goes with it: a reset
+  * killed at any point is finished by the next one or by the next install ([settleReset]). Nothing is
+  * deleted before what is kept has moved.
+  */
+-internal fun retireRuntime(base: File, retired: File, keep: File, paths: List<String>) {
+-    settleReset(retired, keep)
++internal fun retireRuntime(base: File, retired: File, keep: File, paths: List<String>, mounts: MountGuard? = null) {
++    settleReset(retired, keep, mounts = mounts)
+     if (!base.exists()) {
+         // Nothing to take from; the choice still applies to what an earlier reset kept.
+-        pruneKept(keep, paths)
++        pruneKept(keep, paths, mounts)
+         return
+     }
+     val list = File(base, KEEP_LIST)
+@@ -249,7 +397,7 @@ internal fun retireRuntime(base: File, retired: File, keep: File, paths: List<St
+         list.delete()
+         throw IllegalStateException("could not retire the runtime")
+     }
+-    settleReset(retired, keep)
++    settleReset(retired, keep, mounts = mounts)
+ }
+ 
+ /**
+@@ -259,7 +407,7 @@ internal fun retireRuntime(base: File, retired: File, keep: File, paths: List<St
+  * runtime stays as it is and the next attempt picks up from there; with [dropFailed] it is deleted
+  * with whatever could not move.
+  */
+-internal fun settleReset(retired: File, keep: File, dropFailed: Boolean = false) {
++internal fun settleReset(retired: File, keep: File, dropFailed: Boolean = false, mounts: MountGuard? = null) {
+     if (!retired.present()) return
+     val list = File(retired, KEEP_LIST)
+     val listed = readKeepList(list)
+@@ -272,10 +420,10 @@ internal fun settleReset(retired: File, keep: File, dropFailed: Boolean = false)
+         if (!from.renameTo(to) && !dropFailed) throw KeepFailed(rel)
+     }
+     // An unreadable list keeps whatever is already kept.
+-    if (listed != null) pruneKept(keep, listed)
++    if (listed != null) pruneKept(keep, listed, mounts)
+     // The list goes first: a delete cut short leaves nothing that a later settle would keep.
+     list.delete()
+-    retired.deleteRecursivelySafely()
++    retired.deleteRecursivelySafely(mounts)
+ }
+ 
+ /** The kept paths, or null when the list is missing; anything that could leave the rootfs is dropped. */
+@@ -285,9 +433,9 @@ private fun readKeepList(file: File): List<String>? {
+ }
+ 
+ /** Drops what [keep] holds outside [paths]: the latest reset's choice wins. */
+-private fun pruneKept(keep: File, paths: List<String>) {
++private fun pruneKept(keep: File, paths: List<String>, mounts: MountGuard? = null) {
+     if (!keep.present()) return
+-    for (rel in ResetKeep.ALL) if (rel !in paths) File(keep, rel).deleteRecursivelySafely()
++    for (rel in ResetKeep.ALL) if (rel !in paths) File(keep, rel).deleteRecursivelySafely(mounts)
+     keep.deleteEmptyDirs()
+ }
+ 
+@@ -297,12 +445,12 @@ private fun pruneKept(keep: File, paths: List<String>) {
+  * [KeepFailed]; what is not back yet stays in [keep] for the next install. With [dropFailed] the
+  * paths that cannot move are given up instead and [keep] is cleared.
+  */
+-internal fun restoreKept(keep: File, rootfs: File, dropFailed: Boolean = false) {
++internal fun restoreKept(keep: File, rootfs: File, dropFailed: Boolean = false, mounts: MountGuard? = null) {
+     val dropped = File(keep.parentFile, "${keep.name}.dropped")
+-    dropped.deleteRecursivelySafely()
++    dropped.deleteRecursivelySafely(mounts)
+     if (!keep.present()) return
+     val trash = File(rootfs.parentFile, "keep.trash")
+-    trash.deleteRecursivelySafely()
++    trash.deleteRecursivelySafely(mounts, allowWithoutHostProof = true)
+     for (rel in ResetKeep.ALL) {
+         val kept = File(keep, rel)
+         if (!kept.present()) continue
+@@ -322,13 +470,13 @@ internal fun restoreKept(keep: File, rootfs: File, dropFailed: Boolean = false)
+             throw KeepFailed(rel)
+         }
+     }
+-    trash.deleteRecursivelySafely()
++    trash.deleteRecursivelySafely(mounts, allowWithoutHostProof = true)
+     if (!dropFailed) {
+         keep.deleteEmptyDirs()
+         return
+     }
+     // Out of the restore's way in one step, then deleted; a delete cut short is retried next time.
+-    if (keep.renameTo(dropped)) dropped.deleteRecursivelySafely() else keep.deleteRecursivelySafely()
++    if (keep.renameTo(dropped)) dropped.deleteRecursivelySafely(mounts) else keep.deleteRecursivelySafely(mounts)
+ }
+ 
+ /** Removes the empty directories of this tree, itself included; files (and symlinks) stay. */
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestAgentsModeTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestAgentsModeTest.kt
+index 626d225..c6af4e1 100644
+--- a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestAgentsModeTest.kt
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestAgentsModeTest.kt
+@@ -86,4 +86,39 @@ class GuestAgentsModeTest {
+             assertEquals(modified, file.lastModified())
+         } finally { root.deleteRecursively() }
+     }
++
++    @Test fun rootBuildDescribesARealRootChroot() {
++        val root = kotlin.io.path.createTempDirectory("agents-root").toFile()
++        try {
++            val file = File(root, "root/.dsh/AGENTS.md")
++            GuestSetup.writeAgentsMd(root, phoneStorage = false, rootRuntime = true)
++            val text = file.readText()
++            assertTrue(text.contains("chroot"))
++            assertTrue(text.contains("真实 root（UID 0）"))
++            assertFalse(text.contains("proot，免 Root"))
++            // Chroot paths stay guest-side, unlike Direct's absolute host paths.
++            assertTrue(text.contains("`/root/workspace`"))
++            assertFalse(text.contains(root.canonicalPath))
++            assertTrue(text.contains("`\$DSH_HOME/dsh-app/diagnostics.md`"))
++        } finally { root.deleteRecursively() }
++    }
++
++    @Test fun rootBuildLeavesUserFilesAloneAndRewritesStably() {
++        val root = kotlin.io.path.createTempDirectory("agents-root-user").toFile()
++        try {
++            val file = File(root, "root/.dsh/AGENTS.md")
++            file.parentFile.mkdirs()
++            val original = "# My own workspace instructions\n".toByteArray()
++            file.writeBytes(original)
++            GuestSetup.writeAgentsMd(root, phoneStorage = true, rootRuntime = true)
++            assertArrayEquals(original, file.readBytes())
++            GuestSetup.writeAgentsMd(root, phoneStorage = true, rootRuntime = true)
++            val managed = File(root, "root/.dsh/AGENTS.md")
++            assertTrue(managed.readText().startsWith("<!-- dsh-app:managed"))
++            assertTrue(managed.setLastModified(1_234_567_000L))
++            val modified = managed.lastModified()
++            GuestSetup.writeAgentsMd(root, phoneStorage = true, rootRuntime = true)
++            assertEquals(modified, managed.lastModified())
++        } finally { root.deleteRecursively() }
++    }
+ }

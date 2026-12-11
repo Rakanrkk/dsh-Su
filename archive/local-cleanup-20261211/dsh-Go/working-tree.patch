@@ -1,0 +1,3342 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 0ef20c6d..c459a981 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -70,6 +70,13 @@ CI（`.github/workflows/ci.yml`）在 PR 上跑通用检查和改动涉及的部
+ - 未经要求不 commit、不 push、不打 tag、不发布。
+ - 不 force push `main` 或重写共享历史，除非用户在当前对话里明确要求；重写后必须重建受影响的分支与 PR。
+ 
++### GitHub 远端操作
++
++- 对本仓 `Rakanrkk/dsh-Su` 的写与查，`gh` 显式带 `--repo Rakanrkk/dsh-Su`（`gh api` 用 `repos/Rakanrkk/dsh-Su/...` 路径），不依赖登录用户、cwd 或标题推断目标仓库；对上游 `ccch1mneyyy/dsh-Go` 仅限显式指向上游 repo 的只读命令（GET/API 读），见下条。
++- `git push` 显式写 `origin` 并核对实际 URL 是 `github.com/Rakanrkk/dsh-Su`（本地 pre-push 钩子按 URL 白名单强制，upstream 的 pushurl 已设为不可用值）。
++- 创建 PR 前核对 base、head 仓库与 head 分支，且本仓 base 与 PR diff 的路径都在本切片白名单内；不在白名单即停。失败后不 clone 上游自行修复。
++- 上游 `ccch1mneyyy/dsh-Go` 允许只读访问（源码、公开 issue/PR、API 读），用于同步与取证；绝对禁止对上游任何写操作：push、PR、issue、comment、close、merge、tag、release。所有上游访问命令显式指向上游 URL/repo 并仅限读操作。
++- 对自己仓库 `Rakanrkk/dsh-Su`，main 直接正常 push（经 pre-push 白名单），不绕 PR。
+ ### 会话分工
+ 
+ - 主会话只做编排：拆分任务、派发子代理、整合与验收结果，不直接修改文件。
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
+index da4724fd..ce2c63be 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
+@@ -365,9 +365,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+             }
+             runCatching { PhoneRegistry.overlayGate?.close { cleanup -> tasks.runIfInactive(s, cleanup) } }
+             // One virtual display per task: release it when the task ends.
+-            // IPC must stay outside the PhoneTasks lock; the background owner
+-            // check and release are serialized with its next registration.
+-            runCatching { background.endTask(s.id) }
++            // Release IPC must stay off the listener thread (often main); the task
++            // snapshot's runIfInactive guards make the deferral stale-safe.
++            val taskId = s.id
++            ticker.execute { runCatching { background.endTask(taskId) } }
+         }
+         DshService.updateNotification(app)
+         LiveActivity.refresh(app)
+@@ -404,7 +405,14 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+                 if (intent.action != Intent.ACTION_SCREEN_OFF) return
+                 // l10n:keep agent stop reason
+                 onStopRequested("熄屏")
+-                if (PhoneRegistry.backgroundDriver != null) runCatching { background.interrupt() }
++                if (PhoneRegistry.backgroundDriver != null) {
++                    // Capture the stopping task BEFORE queueing: the queued effect
++                    // re-checks ownership under the lock, so a task that begins while
++                    // the effect waits is never interrupted by this stale stop.
++                    val stoppingTask = tasks.snapshot().id
++                    // Release IPC must not block the main thread.
++                    ticker.execute { runCatching { background.interrupt(stoppingTask) } }
++                }
+             }
+         }
+         screenReceiver = r
+@@ -577,6 +585,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+         try {
+             tasks.expireIdle()
+             A11yKeeper.check(app)
++            background.retryPendingReleases()
+             pushIfChanged(force = false)
+         } catch (_: Exception) {
+         }
+@@ -622,7 +631,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+ 
+     override fun beforeHandoff(screen: PhoneScreen): String? {
+         if (screen != PhoneScreen.BACKGROUND || PhoneRegistry.backgroundDriver == null) return null
+-        runCatching { background.endTask() }
++        runCatching { background.endTask(tasks.snapshot().id) }
+         // l10n:keep agent stop reason
+         return "后台屏已释放，App 回到了主屏，用户在主屏上操作。之后请用主屏（s 开头的屏幕号）。"
+     }
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
+index 65622bca..8a61d850 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
+@@ -26,6 +26,9 @@ import java.util.concurrent.Executors
+ import java.util.concurrent.Future
+ import java.util.concurrent.FutureTask
+ import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
++import java.util.Collections
++import java.util.UUID
++import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.atomic.AtomicLong
+ 
+ /**
+@@ -70,7 +73,25 @@ class BackgroundControl private constructor(context: Context) {
+     @Volatile private var channel: PrivilegedChannel? = null
+     @Volatile private var driver: BackgroundDisplay? = null
+     @Volatile private var driverTaskId: Long? = null
++    /** The captured instance an interrupt teardown is retiring; the beginTask publish
++     *  path refuses it, so a task can never adopt a channel about to be dropped. */
++    @Volatile private var retiring: PrivilegedChannel? = null
+     private val endedTaskId = AtomicLong(Long.MIN_VALUE)
++    /** Real cross-privileged owner token prefix: a fresh epoch per App session so a
++     *  previous session's stale release cannot match the live core's owner. */
++    private val epoch: String = UUID.randomUUID().toString()
++    /** Owner tokens whose release the privileged side did not confirm; retried
++     *  idempotently (release-only, never an action replay) and surfaced in [status]. */
++    private val pendingRelease: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
++
++    private fun ownerToken(taskId: Long): String = "task:$epoch:$taskId"
++
++    /** The interrupt teardown decision for one critical section shared with beginTask's
++     *  owner publish: a published newer owner aborts the teardown entirely; otherwise
++     *  the captured instance is retired (when this teardown disconnects transports) so
++     *  no later publish can adopt it, and the shared field is dropped only while it
++     *  still is the captured instance. Applied under the same monitor. */
++    internal data class InterruptRetire(val proceed: Boolean, val dropShared: Boolean, val markRetiring: Boolean)
+ 
+     private fun notifyChanged() = runCatching { onStatusChanged() }
+ 
+@@ -113,6 +134,7 @@ class BackgroundControl private constructor(context: Context) {
+                 ),
+                 "rootSelected" to rootSelected,
+                 "keep" to keep.map(channel?.alive() == true),
++                "pendingRelease" to pendingRelease.toList(),
+             ),
+         )
+     }
+@@ -173,7 +195,7 @@ class BackgroundControl private constructor(context: Context) {
+         }
+         if (selected != "off" && !androidOk()) return mapOf("ok" to false, "reason" to AppStrings.get(app, R.string.background_requires_android))
+         if (selected != mode || selected == "off") {
+-            endTask()
++            driverTaskId?.let { endTask(it) }
+             // Only the transport being left closes: a paired ADB connection or a root process
+             // prepared ahead belongs to the mode being enabled. Off closes everything.
+             val leaving = if (mode == "sui") "shizuku" else mode
+@@ -410,7 +432,12 @@ class BackgroundControl private constructor(context: Context) {
+         if (prepareRoot && preparedRootChannel == null) return false
+         synchronized(this) {
+             if (taskId <= endedTaskId.get() || (driverTaskId ?: Long.MIN_VALUE) > taskId) return false
+-            if (driverTaskId == taskId && driver != null && PhoneRegistry.backgroundDriver === driver) return true
++            if (driverTaskId == taskId && driver != null && PhoneRegistry.backgroundDriver === driver) {
++                // Fast path must still hold a live transport: a dead channel would
++                // register a driver whose every request fails.
++                if (driver!!.availability().ok) return true
++                endTaskLocked(taskId)
++            }
+         }
+         // Channel setup may block. It must not hold the display ownership lock
+         // while an old task is trying to release through an already-live channel.
+@@ -424,15 +451,20 @@ class BackgroundControl private constructor(context: Context) {
+         val active = if (preparedRoot) root.connect() else activeChannel()
+         if (Thread.currentThread().isInterrupted || active == null) return false
+         synchronized(this) {
++            // A retiring instance belongs to an in-flight interrupt teardown; adopting
++            // it would publish a new owner over a channel that is about to be dropped.
++            if (publishRefusesRetiring(retiring, active)) return false
+             val currentRoot = root.connect()?.takeIf { it.alive() }
+             val currentPreparedRoot = BuildConfig.ROOT_RUNTIME && currentRoot != null &&
+                 (!explicitRootPrepared || mode == "off" && currentRoot === preparedRootChannel)
+             if ((!currentPreparedRoot && mode == "off") ||
+                 taskId <= endedTaskId.get() || (driverTaskId ?: Long.MIN_VALUE) > taskId) return false
+             if (driverTaskId == taskId && driver != null && PhoneRegistry.backgroundDriver === driver) return true
+-            if (driver != null) endTask()
++            if (driver != null) endTaskLocked()
+             val usePreparedRoot = currentPreparedRoot
++            val owner = ownerToken(taskId)
+             val d = BackgroundDisplay(
++                owner = owner,
+                 channelProvider = if (usePreparedRoot) {
+                     { root.connect() }
+                 } else {
+@@ -459,32 +491,98 @@ class BackgroundControl private constructor(context: Context) {
+         }
+     }
+ 
+-    /** Releases the display without destroying content (handoff) and unregisters the driver. */
+-    fun endTask(expectedTaskId: Long? = null) {
+-        if (expectedTaskId != null) {
+-            endedTaskId.accumulateAndGet(expectedTaskId) { previous, ended -> maxOf(previous, ended) }
+-            // In-flight setup has no display to release. Do not make the stop
+-            // caller wait for its synchronous IPC; beginTask checks this ID.
++    /**
++     * Releases the display without destroying content (handoff) and unregisters the
++     * driver. [expectedTaskId] is required: a stop or finish must name the task it is
++     * ending, so a stale message can never release a newer task's display.
++     */
++    fun endTask(expectedTaskId: Long) {
++        if (expectedTaskId <= endedTaskId.get()) return
++        endedTaskId.accumulateAndGet(expectedTaskId) { previous, ended -> maxOf(previous, ended) }
++        synchronized(this) {
+             if (expectedTaskId != driverTaskId) return
++            endTaskLocked(expectedTaskId)
+         }
+-        synchronized(this) {
+-            if (expectedTaskId != null && expectedTaskId != driverTaskId) return
+-            val ended = driver
+-            driver = null
+-            driverTaskId = null
+-            if (PhoneRegistry.backgroundDriver === ended) PhoneRegistry.backgroundDriver = null
+-            ended?.release()
+-            notifyChanged()
++    }
++
++    /** Must hold [this] monitor. Unregisters and releases the current driver; an
++     *  unconfirmed release lands in [pendingRelease] for idempotent compensation. */
++    private fun endTaskLocked(expectedTaskId: Long? = null) {
++        if (expectedTaskId != null && expectedTaskId != driverTaskId) return
++        val ended = driver
++        driver = null
++        driverTaskId = null
++        if (PhoneRegistry.backgroundDriver === ended) PhoneRegistry.backgroundDriver = null
++        if (ended != null && !ended.release()) {
++            // The privileged side never confirmed the release (transport gone or the
++            // core refused). Record it: a later attempt is cleanup-only and the
++            // status map shows the pending owner until confirmed.
++            pendingRelease.add(ended.ownerId)
++        }
++        notifyChanged()
++    }
++
++    /** Idempotent compensation for unconfirmed releases: release-only, no action replay.
++     *  A previous App-session epoch's entries are terminal: that privileged core process
++     *  is gone (stdin EOF / binder death took its displays with it), so retrying them
++     *  against the live core would never confirm — a bounded, honest end instead of an
++     *  endless retry loop. */
++    fun retryPendingReleases() {
++        if (pendingRelease.isEmpty()) return
++        for (owner in pendingRelease.toList()) {
++            if (!releaseEntryIsCurrentEpoch(owner, epoch)) {
++                pendingRelease.remove(owner)
++                continue
++            }
++            val channel = root.connect()?.takeIf { it.alive() }
++                ?: channel?.takeIf { it.alive() }
++                ?: continue
++            val confirmed = runCatching {
++                channel.execute(Bundle().apply {
++                    putString(Proto.OP, Proto.OP_RELEASE); putString(Proto.OWNER, owner)
++                }).getBoolean(Proto.RELEASED)
++            }.getOrDefault(false)
++            if (confirmed) pendingRelease.remove(owner)
+         }
+     }
+ 
+     /**
+      * Screen off / lock / channel death: stop and release, and drop the channels a later task
+      * reopens by itself ([PrivilegedPathPolicy.closesOnInterrupt]; root's would need su again).
++     * [expectedTaskId] is required: the effect was queued for one task, so it must re-check
++     * ownership under the lock before touching anything — a new task that began while the
++     * effect sat in the queue is neither ended nor stripped of its channels.
+      */
+-    fun interrupt() {
+-        endTask()
+-        disconnectAll(PrivilegedPathPolicy::closesOnInterrupt)
++    fun interrupt(expectedTaskId: Long) {
++        // Capture this generation's shared channel under the ownership lock: the teardown
++        // only asks the starter that owned it to drop that captured instance, so a newer
++        // task that re-opens the transport after the check keeps its own channel.
++        val captured = synchronized(this) {
++            if (interruptIsStale(driverTaskId, expectedTaskId, endedTaskId.get())) return
++            channel?.let { mode to it }
++        }
++        endTask(expectedTaskId)
++        if (captured == null) return
++        val (capturedMode, oldChannel) = captured
++        val targets = interruptTargets(capturedMode)
++        val disconnects = "shizuku" in targets || "adb" in targets
++        // Atomic retirement: the final ownership check, dropping the shared field and
++        // marking the captured instance as retiring share one critical section with
++        // beginTask's owner publish. A task that re-adopts this same instance (shared
++        // field or starter cache) can neither publish across the teardown nor keep a
++        // channel we are about to drop; a task that already published aborts us first.
++        synchronized(this) {
++            val retire = interruptRetire(driverTaskId, channel, oldChannel, disconnects)
++            if (!retire.proceed) return
++            if (retire.dropShared) channel = null
++            if (retire.markRetiring) retiring = oldChannel
++        }
++        try {
++            if ("shizuku" in targets) (oldChannel as? ShizukuChannel)?.let { shizuku.disconnectIfCurrent(it) }
++            if ("adb" in targets) (oldChannel as? AdbChannel)?.let { adb.disconnectIfCurrent(it) }
++        } finally {
++            synchronized(this) { if (retiring === oldChannel) retiring = null }
++        }
+     }
+ 
+     // ---- channel plumbing --------------------------------------------------
+@@ -707,6 +805,13 @@ class BackgroundControl private constructor(context: Context) {
+     }
+ 
+     private fun transportChanged(source: String) {
++        // A dead transport leaves the live driver pointing at a channel whose every
++        // request now fails; end the task so its display is released and re-registered
++        // on the next request instead of half-operating on a corpse.
++        val dead = synchronized(this) { driver != null && driver?.availability()?.ok != true }
++        if (dead) {
++            driverTaskId?.let { runCatching { endTask(it) } }
++        }
+         notifyChanged()
+         // These callbacks may run on main; startup/PROBE always run on recovery's single slot.
+         if (keep.enabled && (mode == source || source == "sharedApi" && mode in setOf("sui", "shizuku"))) restoreKeptChannel()
+@@ -812,6 +917,41 @@ class BackgroundControl private constructor(context: Context) {
+         /** UserHandle.PER_USER_RANGE: a uid's user is uid / this. */
+         private const val PER_USER_RANGE = 100_000
+ 
++        /** A queued stop effect (screen off) is stale when the driver has moved to another
++         *  task, the task already ended, or nothing is driving at all: it must neither end
++         *  a newer task nor drop that task's channels. */
++        internal fun interruptIsStale(driverTaskId: Long?, expectedTaskId: Long, endedTaskId: Long): Boolean =
++            driverTaskId != expectedTaskId || expectedTaskId <= endedTaskId
++
++        /** Which starters an interrupted generation asks to drop its captured channel:
++         *  only the transport the generation itself used ([PrivilegedPathPolicy
++         *  .closesOnInterrupt] keeps root alive — re-opening needs su again). */
++        internal fun interruptTargets(mode: String): Set<String> =
++            when (mode) {
++                "shizuku", "sui" -> setOf("shizuku")
++                "adb" -> setOf("adb")
++                else -> emptySet()
++            }
++
++        /** The interrupt teardown decision for one critical section shared with
++         *  beginTask's owner publish: a published newer owner aborts the teardown
++         *  entirely; otherwise the captured instance is retired (when this teardown
++         *  disconnects transports) so no later publish can adopt it, and the shared
++         *  field is dropped only while it still is the captured instance. */
++        internal fun interruptRetire(driverTaskId: Long?, channel: PrivilegedChannel?, captured: PrivilegedChannel, disconnects: Boolean): InterruptRetire =
++            if (driverTaskId != null) InterruptRetire(proceed = false, dropShared = false, markRetiring = false)
++            else InterruptRetire(proceed = true, dropShared = channel === captured, markRetiring = disconnects)
++
++        /** The beginTask publish path must refuse an instance an interrupt teardown is
++         *  retiring: adopting it would hand the new task a channel about to be dropped. */
++        internal fun publishRefusesRetiring(retiring: PrivilegedChannel?, candidate: PrivilegedChannel?): Boolean =
++            candidate != null && candidate === retiring
++
++        /** A pending-release entry belongs to the live core only if it carries this App
++         *  session's epoch; anything else names a dead core whose resources are gone. */
++        internal fun releaseEntryIsCurrentEpoch(owner: String, epoch: String): Boolean =
++            owner.startsWith("task:$epoch:")
++
+         @Volatile private var instance: BackgroundControl? = null
+         fun get(context: Context): BackgroundControl =
+             instance ?: synchronized(this) {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt
+index 043cc111..0f04b883 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt
+@@ -19,17 +19,30 @@ import io.github.ccch1mneyyy.dsh_app.phone.TargetInfo
+  * All calls are serialised by the bridge; this class never retries a dispatched action.
+  */
+ class BackgroundDisplay(
++    private val owner: String,
+     private val channelProvider: () -> PrivilegedChannel?,
+     private val releaseChannelProvider: () -> PrivilegedChannel?,
+ ) : PhoneDriver {
+ 
+     override val screen: PhoneScreen = PhoneScreen.BACKGROUND
+ 
++    /** The real cross-privileged owner token; visible to [BackgroundControl] for
++     *  release compensation after an unconfirmed release. */
++    internal val ownerId: String = owner
++
+     @Volatile private var currentPackage: String? = null
+     private var counter = 0
+     private var lastScreenId: String? = null
+     private var lastElements: List<Element> = emptyList()
+     private var previousLabels: Set<String> = emptySet()
++    /** The display and application window the current snapshot was read from; a write
++     *  carries them back so the core can refuse anything read elsewhere. */
++    private var lastDisplayId: Int? = null
++    private var lastWindowId: Int? = null
++    /** The random observation ticket the current complete snapshot was minted with; every
++     *  action echoes it and the core refuses anything else before injecting. Null after
++     *  partial reads, failures, releases and dispatches with unknown outcome. */
++    @Volatile private var observationTicket: String? = null
+ 
+     override fun availability(): Availability {
+         if (Build.VERSION.SDK_INT < BackgroundPolicy.MIN_SDK)
+@@ -49,8 +62,9 @@ class BackgroundDisplay(
+     override fun open(packageName: String): ActionResult {
+         val request = Bundle().apply {
+             putString(Proto.OP, Proto.OP_LAUNCH)
+-            putString(Proto.OWNER, "task")
++            putString(Proto.OWNER, owner)
+             putString(Proto.PKG, packageName)
++            putString(Proto.CLIENT_REV, Proto.REVISION)
+             putInt(Proto.SHORT_SIDE, 720)
+             putInt(Proto.WANT_IMAGE, 0)
+         }
+@@ -64,8 +78,9 @@ class BackgroundDisplay(
+         val pkg = currentPackage ?: return idleSnapshot()
+         val request = Bundle().apply {
+             putString(Proto.OP, Proto.OP_OBSERVE)
+-            putString(Proto.OWNER, "task")
++            putString(Proto.OWNER, owner)
+             putString(Proto.PKG, pkg)
++            putString(Proto.CLIENT_REV, Proto.REVISION)
+             putBoolean(Proto.DETAIL, detail)
+             putBoolean(Proto.WANT_IMAGE, image)
+         }
+@@ -77,10 +92,19 @@ class BackgroundDisplay(
+     /** A failed read is not an empty snapshot; old element numbers are no longer actionable. */
+     internal fun requireObservation(ok: Boolean, code: String?, detail: String?) {
+         if (ok) return
++        invalidateObservation()
++        throw IllegalStateException(Reasons.of(code, detail))
++    }
++
++    /** Old element numbers stop resolving and the window binding is dropped; the next
++     *  action needs a fresh observation (the display itself is unchanged). The observation
++     *  ticket dies with them: a partial or failed read never leaves a writable ticket. */
++    internal fun invalidateObservation() {
+         lastScreenId = null
+         lastElements = emptyList()
+         previousLabels = emptySet()
+-        throw IllegalStateException(Reasons.of(code, detail))
++        lastWindowId = null
++        observationTicket = null
+     }
+ 
+     override fun collect(screenId: String, listElementId: Int, maxPages: Int, until: String?): CollectResult {
+@@ -126,21 +150,41 @@ class BackgroundDisplay(
+             // l10n:keep agent screen protocol
+             return ActionResult(false, "后台屏不支持该系统键，未执行；请用返回或打开指定应用")
+         }
++        // 观测票据先于一切：没有当前完整观测的票据，任何动作都不发送（确知未派发）。
++        val ticket = observationTicket
++        if (ticket == null) {
++            return ActionResult(false, Reasons.of("observationStale", null))
++        }
++        // 身份核对先于任何请求构建：裸元素编号永远不进入发往后台屏的请求。
++        var expect: ElementExpect? = null
++        when (action) {
++            is PhoneAction.Tap -> expect = expectFor(action.elementId)
++            is PhoneAction.Type -> expect = expectFor(action.elementId)
++            else -> {}
++        }
++        if (expect == null && (action is PhoneAction.Tap || action is PhoneAction.Type)) {
++            return ActionResult(
++                // l10n:keep agent screen protocol
++                false, "目标编号不在当前快照里：请重新观察后台屏，不要按编号直接操作",
++            )
++        }
+         val request = Bundle().apply {
+-            putString(Proto.OWNER, "task")
++            putString(Proto.OWNER, owner)
+             putString(Proto.PKG, pkg)
++            putString(Proto.CLIENT_REV, Proto.REVISION)
++            putString(Proto.OBS_TICKET, ticket)
+         }
+         when (action) {
+             is PhoneAction.Tap -> {
+                 request.putString(Proto.OP, Proto.OP_TAP)
+                 request.putInt(Proto.ELEMENT, action.elementId)
+                 request.putBoolean(Proto.LONG, action.long)
+-                fingerprint(action.elementId, request)
++                putExpect(request, expect!!)
+             }
+             is PhoneAction.Type -> {
+                 request.putString(Proto.OP, Proto.OP_TEXT)
+                 request.putInt(Proto.ELEMENT, action.elementId)
+-                fingerprint(action.elementId, request)
++                putExpect(request, expect!!)
+                 request.putString(Proto.TEXT, action.text)
+                 request.putBoolean(Proto.SUBMIT, action.submit)
+                 // 解除限制 › 密码和验证码: the privileged side refuses such inputs unless told so.
+@@ -157,34 +201,78 @@ class BackgroundDisplay(
+             // l10n:keep agent screen protocol
+             is PhoneAction.TapXY -> return ActionResult(false, "后台屏按元素编号操作，不用坐标")
+         }
++        val response = try {
++            channel().execute(request)
++        } catch (e: Exception) {
++            // transport 边界：通道抛出时动作是否已送达未知——保守失效，绝不返回可重放的成功。
++            invalidateObservation()
++            // l10n:keep agent screen protocol
++            return ActionResult(false, "后台屏通道异常，动作是否已送达未知；请重新观察，不要重复未确认的动作")
++        }
+         // l10n:keep agent screen protocol
+-        return toResult(channel().execute(request), "已在后台屏执行")
++        return toResult(response, "已在后台屏执行")
+     }
+ 
+     override fun foregroundPackage(): String? = currentPackage
+ 
+-    fun release() {
+-        runCatching {
++    /** Releases the display and reports whether the privileged side confirmed it.
++     *  False means the caller must surface a pending cleanup — never assume the
++     *  display is gone. */
++    fun release(): Boolean {
++        val released = runCatching {
+             // Cleanup may use an existing session, but must not connect or start a new process.
+             releaseChannelProvider()?.execute(Bundle().apply {
+-                putString(Proto.OP, Proto.OP_RELEASE); putString(Proto.OWNER, "task")
++                putString(Proto.OP, Proto.OP_RELEASE); putString(Proto.OWNER, owner)
+             })
+-        }
++        }.getOrNull()?.getBoolean(Proto.RELEASED) == true
+         currentPackage = null
+         lastScreenId = null
+         lastElements = emptyList()
+         previousLabels = emptySet()
++        lastDisplayId = null
++        lastWindowId = null
++        observationTicket = null
++        return released
+     }
+ 
+-    private fun fingerprint(elementId: Int, request: Bundle) {
+-        val e = lastElements.getOrNull(elementId - 1) ?: return
+-        request.putString(Proto.EXPECT_ROLE, e.role)
+-        request.putString(Proto.EXPECT_LABEL, e.label)
+-        e.viewId?.let { request.putString(Proto.EXPECT_VIEW_ID, it) }
++    /** The full observed identity of one element, sent with every tap and type so the
++     *  privileged side can refuse a stale number instead of hitting whatever sits there now. */
++    internal data class ElementExpect(
++        val displayId: Int,
++        val windowId: Int,
++        val role: String,
++        val label: String,
++        val viewId: String?,
++    )
++
++    /** Null: the snapshot no longer knows this number, the display, or the window — the
++     *  action must not be sent at all, certainly not as a bare index. */
++    internal fun expectFor(elementId: Int): ElementExpect? {
++        val displayId = lastDisplayId ?: return null
++        val windowId = lastWindowId ?: return null
++        val e = lastElements.getOrNull(elementId - 1) ?: return null
++        return ElementExpect(displayId, windowId, e.role, e.label, e.viewId)
++    }
++
++    private fun putExpect(request: Bundle, expect: ElementExpect) {
++        for ((key, value) in expectFields(expect)) {
++            if (value is Int) request.putInt(key, value) else request.putString(key, value as String?)
++        }
+     }
+ 
+     private fun toResult(response: Bundle, okMessage: String): ActionResult {
+         val ok = response.getBoolean(Proto.OK)
++        if (invalidatesCache(
++                ok = ok,
++                dispatched = response.getBoolean(Proto.DISPATCHED),
++                errorCode = response.getString(Proto.ERROR),
++            )
++        ) {
++            // 保守失效：请求已发出后任何失败——stale 码、settling 被取消的
++            // cancelled/timeout/deviceUnavailable，甚至 locked——都让旧快照与票据作废；
++            // 看不见的屏幕上不重放动作。
++            invalidateObservation()
++        }
+         val message = if (ok) okMessage else Reasons.of(response.getString(Proto.ERROR), response.getString(Proto.ERROR_DETAIL))
+         val snap = if (response.containsKey(Proto.COUNT) || response.getBoolean(Proto.SECURE))
+             snapshot(response, markNew = true) else null
+@@ -195,27 +283,110 @@ class BackgroundDisplay(
+         val id = "b${++counter}"
+         val pkg = response.getString(Proto.FG_PKG) ?: currentPackage
+         val appLabel = response.getString(Proto.APP_LABEL)
++        val imageOmitted = response.getBoolean(Proto.IMAGE_OMITTED)
+         if (response.getBoolean(Proto.SECURE)) {
+-            lastScreenId = id; lastElements = emptyList(); previousLabels = emptySet()
++            invalidateObservation()
+             // l10n:keep agent screen protocol
+             val text = "屏幕 $id · 后台屏 · 受保护页面（支付或密码），已交还用户"
+             return ScreenSnapshot(id, text, appLabel, pkg, secure = true)
+         }
+-        val elements = buildElements(response, markNew)
++        val partial = response.getBoolean(Proto.PARTIAL)
++        val truncated = response.getBoolean(Proto.TRUNCATED)
++        val total = response.getInt(Proto.TOTAL, -1).takeIf { it > 0 }
++        val ticket = response.getString(Proto.OBS_TICKET)
++        if (missingTicketViolation(response.containsKey(Proto.COUNT), partial, ticket)) {
++            // A complete read from a rev-2 core always carries a fresh ticket; absence
++            // means the peer is not rev-2 — nothing here may be acted on.
++            invalidateObservation()
++            // l10n:keep agent screen protocol
++            return ScreenSnapshot(id, "屏幕 $id · 后台屏 · 协议版本不匹配（响应缺少观测票据）；请重启不打扰模式后再试", appLabel, pkg)
++        }
++        return applyObservation(
++            id = id,
++            partial = partial,
++            truncated = truncated,
++            total = total,
++            ticket = ticket,
++            elements = buildElements(response, markNew),
++            displayId = response.getInt(Proto.DISPLAY_ID, -1).takeIf { it >= 0 },
++            windowId = response.getInt(Proto.WINDOW, -1).takeIf { it >= 0 },
++            appLabel = appLabel,
++            pkg = pkg,
++            poor = response.getBoolean(Proto.POOR),
++            portrait = response.getBoolean(Proto.PORTRAIT, true),
++            keyboardUp = response.getBoolean(Proto.KEYBOARD_UP, false),
++            imageOmitted = imageOmitted,
++            image = if (imageOmitted) null else response.getByteArray("imageBytes"),
++            imageMime = response.getString("imageMime"),
++        )
++    }
++
++    /** Decides what a response's observation means for the cached numbers. A partial read
++     *  with no elements is not an empty screen: nothing is known, so nothing stays usable.
++     *  A partial read with elements (scan budget or missing-child cut) keeps those elements
++     *  for display only — with no ticket and no window binding none of them is operable.
++     *  A complete read binds display, window and a fresh ticket; a display-only truncation
++     *  says so without touching operability. */
++    internal fun applyObservation(
++        id: String,
++        partial: Boolean,
++        truncated: Boolean,
++        total: Int?,
++        ticket: String?,
++        elements: List<Element>,
++        displayId: Int?,
++        windowId: Int?,
++        appLabel: String?,
++        pkg: String?,
++        poor: Boolean,
++        portrait: Boolean,
++        keyboardUp: Boolean,
++        imageOmitted: Boolean,
++        image: ByteArray?,
++        imageMime: String?,
++    ): ScreenSnapshot {
++        if (partial && elements.isEmpty()) {
++            invalidateObservation()
++            // l10n:keep agent screen protocol
++            val text = "屏幕 $id · 后台屏 · 读取未完成（当前界面未知）；请重新观察，不要依赖旧编号，也不要重复未确认的动作"
++            return ScreenSnapshot(id, text, appLabel, pkg, secure = false)
++        }
++        if (partial) {
++            // 采集不完整：元素仅供查看；没有票据、没有窗口绑定，任何编号都不可操作。
++            lastElements = elements
++            lastScreenId = id
++            lastWindowId = null
++            observationTicket = null
++            var text = BackgroundTree.render(id, appLabel, portrait, keyboardUp, elements, background = true, poorTree = poor)
++            // l10n:keep agent screen protocol
++            text += "\n（本页控件树读取不完整：以下编号仅用于查看，暂不可操作；请重新观察，不要按这些编号执行动作）"
++            if (imageOmitted) {
++                // l10n:keep agent screen protocol
++                text += "\n（本页含敏感输入或控件树未完整读取，已省略截图；可继续使用已脱敏的文字信息）"
++            }
++            previousLabels = elements.map { it.label }.filter { it.isNotEmpty() }.toSet()
++            return ScreenSnapshot(id, text, appLabel, pkg, secure = false, poorTree = poor,
++                image = image, imageMime = if (image == null) null else imageMime)
++        }
++        // 完整观测：绑定 display、window 与新票据；列表内编号可操作。
+         lastElements = elements
+         lastScreenId = id
+-        val poor = response.getBoolean(Proto.POOR)
+-        val portrait = response.getBoolean(Proto.PORTRAIT, true)
+-        val keyboardUp = response.getBoolean(Proto.KEYBOARD_UP, false)
++        displayId?.let { lastDisplayId = it }
++        lastWindowId = windowId
++        observationTicket = ticket
+         var text = BackgroundTree.render(id, appLabel, portrait, keyboardUp, elements, background = true, poorTree = poor)
+-        if (response.getBoolean(Proto.IMAGE_OMITTED)) {
++        if (truncated) {
++            val shown = elements.size
++            // l10n:keep agent screen protocol
++            text += "\n（本页共 ${total ?: shown} 项，列表只显示前 $shown 项；列表之外的编号不可操作，用 collect 或 scroll 确认其余内容）"
++        }
++        if (imageOmitted) {
+             // l10n:keep agent screen protocol
+             text += "\n（本页含敏感输入或控件树未完整读取，已省略截图；可继续使用已脱敏的文字信息）"
+         }
+         previousLabels = elements.map { it.label }.filter { it.isNotEmpty() }.toSet()
+-        val image = if (response.getBoolean(Proto.IMAGE_OMITTED)) null else response.getByteArray("imageBytes")
+         return ScreenSnapshot(id, text, appLabel, pkg, secure = false, poorTree = poor,
+-            image = image, imageMime = if (image == null) null else response.getString("imageMime"))
++            image = image, imageMime = if (image == null) null else imageMime)
+     }
+ 
+     private fun buildElements(response: Bundle, markNew: Boolean): List<Element> {
+@@ -259,8 +430,34 @@ class BackgroundDisplay(
+ 
+     private fun idleSnapshot(): ScreenSnapshot {
+         val id = "b${++counter}"
+-        lastScreenId = id; lastElements = emptyList()
++        lastScreenId = id; lastElements = emptyList(); lastWindowId = null; observationTicket = null
+         // l10n:keep agent screen protocol
+         return ScreenSnapshot(id, "屏幕 $id · 后台屏 · 空闲，用 open 打开应用", null, null)
+     }
++
++    companion object {
++        /** The identity as it travels on the wire: every key always present, null values kept,
++         *  so the core can tell a null view id from a missing field. */
++        internal fun expectFields(expect: ElementExpect): List<Pair<String, Any?>> = listOf(
++            Proto.EXPECT_DISPLAY to expect.displayId,
++            Proto.EXPECT_WINDOW to expect.windowId,
++            Proto.EXPECT_ROLE to expect.role,
++            Proto.EXPECT_LABEL to expect.label,
++            Proto.EXPECT_VIEW_ID to expect.viewId,
++        )
++
++        /** Production decision behind [toResult]; kept pure so the wire rules stay testable.
++         *  Conservative by contract: once a request was sent, ANY failure response — known
++         *  stale codes, cancelled/timeout/deviceUnavailable from a cancelled settle, even
++         *  an unrelated refusal like locked — kills the cached observation and its ticket,
++         *  so nothing is replayed on a screen we can no longer see. Only refusals decided
++         *  before any request was built keep the cache untouched. */
++        internal fun invalidatesCache(ok: Boolean, dispatched: Boolean, errorCode: String?): Boolean =
++            !ok
++
++        /** A complete read (COUNT present, not partial) must carry a fresh ticket; anything
++         *  else answering with elements is not a rev-2 core and must not be acted on. */
++        internal fun missingTicketViolation(hasCount: Boolean, partial: Boolean, ticket: String?): Boolean =
++            hasCount && !partial && ticket == null
++    }
+ }
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt
+index 96884ab1..32e2464f 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt
+@@ -74,8 +74,22 @@ class PrivilegedDisplayCore(private val context: Context) {
+     private var width = 0
+     private var height = 0
+     private val released = AtomicBoolean(false)
++    /**
++     * The one currently-valid observation ticket: a random unguessable string minted per
++     * complete read (never a counter, so a restarted core cannot re-issue a live one).
++     * Rotated by every complete observation, revoked by partial reads, failed reads,
++     * secure screens, releases and dispatched-with-unknown writes. Actions must echo it.
++     */
++    @Volatile private var observationTicket: String? = null
++    /**
++     * Tombstone of the last owner this core fully released. A release whose ack was
++     * lost on a dead transport can be re-confirmed idempotently against this name —
++     * it never re-releases or claims the live owner's resources.
++     */
++    @Volatile private var lastReleasedOwner: String? = null
+ 
+-    private class Fault(val code: String) : Exception()
++    /** [dispatched]: the write reached the app or the input pipeline before failing. */
++    private class Fault(val code: String, val dispatched: Boolean = false) : Exception()
+ 
+     /** The single entry point for both transports. Always returns a response Bundle. */
+     fun handle(request: Bundle): Bundle {
+@@ -125,6 +139,12 @@ class PrivilegedDisplayCore(private val context: Context) {
+             response.putBoolean(Proto.OK, false)
+             response.putString(Proto.ERROR, failureCode(e))
+             failureDetail(e)?.let { response.putString(Proto.ERROR_DETAIL, it) }
++            if (e is Fault && e.dispatched) {
++                // The write reached the pipeline with unknown outcome: the ticket dies so
++                // the stale observation can never authorize another action.
++                observationTicket = null
++                response.putBoolean(Proto.DISPATCHED, true)
++            }
+         }
+         return response
+     }
+@@ -145,17 +165,30 @@ class PrivilegedDisplayCore(private val context: Context) {
+         val ownerId = request.getString(Proto.OWNER).orEmpty()
+         if (op == null || ownerId.isEmpty()) throw Fault("invalidArguments")
+         if (op == Proto.OP_RELEASE) {
+-            if (owner == ownerId) releaseAll()
+-            response.putBoolean("released", true)
++            // Real receipt: only the live task owner's release releases, and an owner
++            // this core already released keeps confirming true (lost-ack convergence).
++            // Anyone else gets an explicit refusal — never a release or a takeover of
++            // the live owner's resources.
++            val confirmed = releaseConfirmed(owner, lastReleasedOwner, ownerId) { releaseAll() }
++            response.putBoolean(Proto.RELEASED, confirmed)
++            if (!confirmed && owner != null && owner != ownerId) throw Fault("releaseIdentityMismatch")
+             return
+         }
+         if (owner != null && owner != ownerId) throw Fault("identityChanged")
++        // rev-2 强制字段：旧版本客户端在第一次请求即受控失败（release 除外，只释放不注入）。
++        if (!revisionOk(request.getString(Proto.CLIENT_REV))) throw Fault("revisionMismatch")
+         if (keyguard?.isKeyguardLocked == true) throw Fault("locked")
+         val pkg = request.getString(Proto.PKG).orEmpty()
+         if (!PACKAGE.matches(pkg)) throw Fault("invalidArguments")
+-
++        // 观测票据先于一切注入：没有当前完整观测的票据 = 旧观测，零注入拒绝。
++        if (op == Proto.OP_TAP || op == Proto.OP_SCROLL || op == Proto.OP_KEY || op == Proto.OP_TEXT) {
++            if (!ticketOk(observationTicket, request.getString(Proto.OBS_TICKET))) throw Fault("observationStale")
++        }
+         when (op) {
+             Proto.OP_CREATE, Proto.OP_LAUNCH -> {
++                // First live task claims the core; any other owner (stale task or a
++                // previous App session) is refused before touching the display.
++                if (owner != null && owner != ownerId) throw Fault("identityChanged")
+                 owner = ownerId
+                 if (display == null) createDisplay(request)
+                 response.putInt(Proto.DISPLAY_ID, displayId())
+@@ -331,12 +364,22 @@ class PrivilegedDisplayCore(private val context: Context) {
+         response.putInt(Proto.DISPLAY_ID, Display.DEFAULT_DISPLAY)
+     }
+ 
+-    private fun releaseAll() = synchronized(lock) {
++    private fun releaseAll(): Boolean = synchronized(lock) {
++        observationTicket = null
++        // Each reference is cleared only by its own successful close: a failed release
++        // keeps the resource so the same owner's next attempt retries a real cleanup,
++        // instead of "succeeding" against a reference the previous attempt dropped.
++        val displayGone = display?.let { cleanupStep({ it.release() }, { display = null }) } ?: true
++        val readerGone = reader?.let { cleanupStep({ it.close() }, { reader = null }) } ?: true
++        if (!displayGone || !readerGone) {
++            // The release did not complete: keep the surviving resource reference and the
++            // owner binding so the same owner stays authorized to retry, and report
++            // failure instead of faking it. No tombstone on a partial release.
++            return@synchronized false
++        }
++        lastReleasedOwner = owner
+         owner = null
+-        var failed = false
+-        try { display?.release() } catch (_: Throwable) { failed = true } finally { display = null }
+-        try { reader?.close() } catch (_: Throwable) { failed = true } finally { reader = null }
+-        if (failed) { /* best effort */ }
++        true
+     }
+ 
+     /** Explicit display-0 launch; it neither checks app foreground/a11y nor creates a virtual display. */
+@@ -362,6 +405,14 @@ class PrivilegedDisplayCore(private val context: Context) {
+ 
+     // ---- observation (tree + optional screenshot) --------------------------
+ 
++    /** A fresh random ticket for one complete read; not a counter, so a restarted core
++     *  cannot collide with a ticket it handed out in a previous life. */
++    private fun mintTicket(): String {
++        val bytes = ByteArray(16)
++        java.security.SecureRandom().nextBytes(bytes)
++        return bytes.joinToString("") { "%02x".format(it) }
++    }
++
+     private fun observe(pkg: String, wantImage: Boolean, response: Bundle, requireTree: Boolean = false) {
+         val id = displayId()
+         response.putInt(Proto.DISPLAY_ID, id)
+@@ -375,10 +426,28 @@ class PrivilegedDisplayCore(private val context: Context) {
+         val failure = treeResult.exceptionOrNull()
+         if (failure is Fault && failure.code == "secureWindow") secure = true
+         response.putBoolean(Proto.SECURE, secure)
+-        if (secure) { response.putBoolean(Proto.POOR, false); response.putInt(Proto.COUNT, 0); return }
++        if (secure) {
++            // A secure screen reveals nothing: any prior ticket is dead, none is minted.
++            observationTicket = null
++            response.putBoolean(Proto.POOR, false); response.putInt(Proto.COUNT, 0); return
++        }
+         // A read must report its failure; observation after an already-dispatched write
+         // must not turn that write into a failed action that a caller might replay.
+         val tree = if (requireTree) treeResult.getOrThrow() else treeResult.getOrNull()
++        if (tree == null || !tree.complete) {
++            // A failed or cut read must not masquerade as an empty screen: the receiver
++            // drops its cached numbers instead of acting on stale ones. The previous
++            // ticket is revoked — a partial read never leaves a writable ticket behind.
++            observationTicket = null
++            response.putBoolean(Proto.PARTIAL, true)
++        } else {
++            // A complete read mints a fresh ticket (rotating the old one out) and binds
++            // the window the elements were read from.
++            response.putInt(Proto.WINDOW, tree.windowId)
++            val ticket = mintTicket()
++            observationTicket = ticket
++            response.putString(Proto.OBS_TICKET, ticket)
++        }
+         // The screenshot contains the whole viewport, including nodes beyond the 120-line
+         // text limit. Never attach it when secrets were found or the scan was incomplete.
+         // The typing unlock changes permission to write, never permission to reveal a secret.
+@@ -395,6 +464,13 @@ class PrivilegedDisplayCore(private val context: Context) {
+ 
+     private fun emitElements(elements: List<BgNode>, response: Bundle) {
+         val capped = elements.take(120)
++        if (elements.size > capped.size) {
++            // Display-only truncation: the listed ids stay fully operable (a fresh ticket
++            // and window binding already went out); [PARTIAL] stays reserved for an
++            // incomplete collection, which the receiver must treat as unactionable.
++            response.putBoolean(Proto.TRUNCATED, true)
++            response.putInt(Proto.TOTAL, elements.size)
++        }
+         val n = capped.size
+         response.putInt(Proto.COUNT, n)
+         response.putBoolean(Proto.POOR, elements.count { it.label.isNotEmpty() } < 5)
+@@ -491,6 +567,8 @@ class PrivilegedDisplayCore(private val context: Context) {
+         var complete = true
+         var hasSecrets = false
+         var target: AccessibilityNodeInfo? = null
++        /** Accessibility id of the application window the elements were read from. */
++        var windowId = 0
+     }
+ 
+     private fun readTree(displayId: Int, pkg: String): TreeRead {
+@@ -517,6 +595,7 @@ class PrivilegedDisplayCore(private val context: Context) {
+                 ?: throw Fault(if (roots.firstOrNull() != null) "displayTargetChanged" else "treeUnavailable")
+             val tree = TreeRead(targetId)
+             tree.complete = selected.complete
++            tree.windowId = windows[selected.index].id
+             try {
+                 walk(roots[selected.index]!!, tree, 0, 600)
+                 assignRegions(tree.elements)
+@@ -643,17 +722,53 @@ class PrivilegedDisplayCore(private val context: Context) {
+         }
+     }
+ 
++    /** One element's semantic identity: role, label and view id, exactly as observed. */
++    internal data class Identity(val role: String, val label: String, val viewId: String?)
++
+     // ---- actions -----------------------------------------------------------
+ 
++    /** [identityOf] over the wire form: only keys actually present enter the map, so a
++     *  missing field stays missing (a null value travels and is kept, see [identityKeys]). */
++    private fun identityOf(request: Bundle): Identity? {
++        val fields = HashMap<String, String?>()
++        for (key in identityKeys) if (request.containsKey(key)) fields[key] = request.getString(key)
++        return identityOf(fields)
++    }
++
++    /** Marks a failure as dispatched: the write reached the app or the input pipeline, so
++     *  the receiver must drop its cached numbers and never silently replay this action. */
++    private fun dispatched(e: Throwable): Fault = when (e) {
++        is Fault -> if (e.dispatched) e else Fault(e.code, dispatched = true)
++        else -> Fault(failureCode(e), dispatched = true)
++    }
++
+     private fun resolveElement(pkg: String, request: Bundle): BgNode {
+         val index = request.getInt(Proto.ELEMENT, -1)
+         if (index < 1) throw Fault("invalidArguments")
+-        val elements = readTree(displayId(), pkg).elements
+-        val e = elements.getOrNull(index - 1) ?: throw Fault("elementMissing")
+-        val expectRole = request.getString(Proto.EXPECT_ROLE)
+-        val expectLabel = request.getString(Proto.EXPECT_LABEL)
+-        if (expectRole != null && expectRole != e.role) throw Fault("staleSnapshot")
+-        if (expectLabel != null && expectLabel.isNotEmpty() && !e.label.startsWith(expectLabel.take(12))) throw Fault("staleSnapshot")
++        // A tap names its target by the whole observed identity: display, window, and the
++        // element's role/label/view id. A bare index — any field missing, a different
++        // display, a rebuilt window, or an identity that no longer addresses exactly one
++        // live node — is refused, never executed against whatever sits at that number now.
++        if (!request.containsKey(Proto.EXPECT_DISPLAY) ||
++            request.getInt(Proto.EXPECT_DISPLAY) != displayId()
++        ) throw Fault("displayTargetChanged")
++        val expect = identityOf(request) ?: throw Fault("invalidArguments")
++        // A twin beyond the scan budget must not smuggle a node through: when the fresh
++        // tree is incomplete the identity cannot be checked against the whole screen,
++        // so nothing is injected at all.
++        val tree = readTree(displayId(), pkg)
++        if (!tree.complete) throw Fault("incompleteTree")
++        if (tree.windowId != request.getInt(Proto.EXPECT_WINDOW, -1)) throw Fault("staleSnapshot")
++        val e = tree.elements.getOrNull(index - 1) ?: throw Fault("elementMissing")
++        if (!identityMatches(expect, Identity(e.role, e.label, e.viewId))) throw Fault("staleSnapshot")
++        if (identityAmbiguous(expect, tree.elements.map { Identity(it.role, it.label, it.viewId) })) {
++            // The identity is ambiguous on this screen: refusing is the only safe answer.
++            throw Fault("staleSnapshot")
++        }
++        // Same rule as writes: a target with a blank label and no stable view id cannot be
++        // re-identified once the screen changes, so it is never injected either. An empty
++        // input box with a real view id stays tappable.
++        if (!writeIdentitySufficient(expect)) throw Fault("identityInsufficient")
+         return e
+     }
+ 
+@@ -662,7 +777,13 @@ class PrivilegedDisplayCore(private val context: Context) {
+         val cx = (e.bounds.left + e.bounds.right) / 2
+         val cy = (e.bounds.top + e.bounds.bottom) / 2
+         val long = request.getBoolean(Proto.LONG)
+-        injectTap(cx, cy, long)
++        // From here the events enter the input pipeline: any failure leaves the outcome
++        // unknown, so the caller must not replay or trust its previous observation.
++        try {
++            injectTap(cx, cy, long)
++        } catch (e: Throwable) {
++            throw dispatched(e)
++        }
+     }
+ 
+     private fun scroll(request: Bundle) {
+@@ -676,15 +797,25 @@ class PrivilegedDisplayCore(private val context: Context) {
+             "right" -> intArrayOf(cx - span, cy, cx + span, cy)
+             else -> throw Fault("invalidArguments")
+         }
+-        injectSwipe(p[0], p[1], p[2], p[3], 400)
++        // Once the gesture starts, its outcome is unknown on failure (see [tap]).
++        try {
++            injectSwipe(p[0], p[1], p[2], p[3], 400)
++        } catch (e: Throwable) {
++            throw dispatched(e)
++        }
+     }
+ 
+     private fun globalKey(key: String?) {
+         val code = KEYS[key] ?: throw Fault("invalidArguments")
+         val now = SystemClock.uptimeMillis()
+         injectKey(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0))
+-        sleepChecked(4)
+-        injectKey(KeyEvent(SystemClock.uptimeMillis(), now, KeyEvent.ACTION_UP, code, 0))
++        // The DOWN key has been injected: from here the outcome is unknown on failure.
++        try {
++            sleepChecked(4)
++            injectKey(KeyEvent(SystemClock.uptimeMillis(), now, KeyEvent.ACTION_UP, code, 0))
++        } catch (e: Throwable) {
++            throw dispatched(e)
++        }
+     }
+ 
+     private fun typeText(pkg: String, request: Bundle, response: Bundle) {
+@@ -692,19 +823,30 @@ class PrivilegedDisplayCore(private val context: Context) {
+         val index = request.getInt(Proto.ELEMENT, -1)
+         if (index < 1 || text.isEmpty() || text.length > 500 || '\u0000' in text) throw Fault("invalidArguments")
+         val vd = display ?: throw Fault("displayMissing")
++        // Same identity contract as [resolveElement]: display, window, and an identity
++        // that addresses exactly one live node.
++        if (!request.containsKey(Proto.EXPECT_DISPLAY) ||
++            request.getInt(Proto.EXPECT_DISPLAY) != vd.display.displayId
++        ) throw Fault("displayTargetChanged")
++        val expect = identityOf(request) ?: throw Fault("invalidArguments")
++        // A write demands stronger identity than a tap: a blank label with no view id
++        // cannot be re-verified against a rebuilt screen, so it never receives text.
++        if (!writeIdentitySufficient(expect)) throw Fault("identityInsufficient")
+         val conn = TreeConnection(context, pkg)
+         try {
+             val automation = try { conn.open(vd.display) } catch (_: Throwable) { throw Fault("textConnectionUnavailable") }
+-            val node = readTree(automation, vd.display.displayId, pkg, index).target ?: throw Fault("elementMissing")
++            val tree = readTree(automation, vd.display.displayId, pkg, index)
++            // Same completeness gate as [resolveElement]: an unfinished scan cannot
++            // prove the identity unique, so no text is sent at all.
++            if (!tree.complete) throw Fault("incompleteTree")
++            if (tree.windowId != request.getInt(Proto.EXPECT_WINDOW, -1)) throw Fault("staleSnapshot")
++            val treeIdentities = tree.elements.map { Identity(it.role, it.label, it.viewId) }
++            if (identityAmbiguous(expect, treeIdentities)) throw Fault("staleSnapshot")
++            val node = tree.target ?: throw Fault("elementMissing")
+             try {
+                 if (!node.refresh()) throw Fault("textTargetChanged")
+                 val current = toElement(node, bestText(node), Rect(), 0)
+-                val expectRole = request.getString(Proto.EXPECT_ROLE)
+-                val expectLabel = request.getString(Proto.EXPECT_LABEL)
+-                val expectViewId = request.getString(Proto.EXPECT_VIEW_ID)
+-                if (expectRole != null && expectRole != current.role ||
+-                    expectLabel != null && expectLabel != current.label ||
+-                    expectViewId != null && expectViewId != current.viewId) throw Fault("staleSnapshot")
++                if (!identityMatches(expect, Identity(current.role, current.label, current.viewId))) throw Fault("staleSnapshot")
+                 if (isSecret(node) && !request.getBoolean(Proto.ALLOW_SECRET, false)) throw Fault("textRequiresManual")
+                 if (!node.isEditable || node.actionList.none { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                     throw Fault("textUnsupported")
+@@ -717,21 +859,27 @@ class PrivilegedDisplayCore(private val context: Context) {
+                 val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                 })
+-                response.putBoolean(Proto.ACCEPTED, accepted)
+-                if (!accepted) throw Fault("inputRejected")
+-                val deadline = SystemClock.uptimeMillis() + 1500
+-                while (true) {
+-                    runCatching { invoke(automation, "clearCache") }
+-                    if (!node.refresh()) throw Fault("textTargetChanged")
+-                    val now = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+-                    if (now == text) break
+-                    if (SystemClock.uptimeMillis() >= deadline) throw Fault("textReadbackMismatch")
+-                    sleepChecked(50)
+-                }
+-                response.putString(Proto.READBACK, BackgroundTree.cap(text))
+-                if (submit) {
+-                    if (!node.isFocused) throw Fault("textTargetChanged")
+-                    globalKey("enter")
++                // The set-text action has been sent to the app: from here the outcome is
++                // unknown on failure, and the old observation must not survive it (see [tap]).
++                try {
++                    response.putBoolean(Proto.ACCEPTED, accepted)
++                    if (!accepted) throw Fault("inputRejected")
++                    val deadline = SystemClock.uptimeMillis() + 1500
++                    while (true) {
++                        runCatching { invoke(automation, "clearCache") }
++                        if (!node.refresh()) throw Fault("textTargetChanged")
++                        val now = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
++                        if (now == text) break
++                        if (SystemClock.uptimeMillis() >= deadline) throw Fault("textReadbackMismatch")
++                        sleepChecked(50)
++                    }
++                    response.putString(Proto.READBACK, BackgroundTree.cap(text))
++                    if (submit) {
++                        if (!node.isFocused) throw Fault("textTargetChanged")
++                        globalKey("enter")
++                    }
++                } catch (e: Throwable) {
++                    throw dispatched(e)
+                 }
+             } finally { node.recycle() }
+         } finally { conn.close() }
+@@ -982,6 +1130,62 @@ class PrivilegedDisplayCore(private val context: Context) {
+     }
+ 
+     companion object {
++        /** The request keys the identity check requires — all three, always, null kept. */
++        internal val identityKeys = listOf(Proto.EXPECT_ROLE, Proto.EXPECT_LABEL, Proto.EXPECT_VIEW_ID)
++
++        /** The identity a write carries. Null: a required key is missing — a bare index
++         *  from an older app build, never executed against the live tree. */
++        internal fun identityOf(fields: Map<String, String?>): Identity? {
++            if (identityKeys.any { !fields.containsKey(it) }) return null
++            val role = fields[Proto.EXPECT_ROLE] ?: return null
++            val label = fields[Proto.EXPECT_LABEL] ?: return null
++            return Identity(role, label, fields[Proto.EXPECT_VIEW_ID])
++        }
++
++        /** Full equality, null equals null. A shared label prefix or a blank label matches
++         *  nothing by itself: the identity must address this one node and only this node. */
++        internal fun identityMatches(expect: Identity, actual: Identity): Boolean =
++            expect.role == actual.role && expect.label == actual.label && expect.viewId == actual.viewId
++
++        /** More than one live node carries the same identity: the pair number+identity is
++         *  ambiguous and refusing is the only safe answer. */
++        internal fun identityAmbiguous(expect: Identity, identities: List<Identity>): Boolean =
++            identities.count { identityMatches(expect, it) } > 1
++
++        /** A write needs identity that survives a rebuilt screen: a blank label with no
++         *  view id cannot be re-verified, so it is refused before any text is sent. */
++        internal fun writeIdentitySufficient(identity: Identity): Boolean =
++            identity.label.isNotBlank() || identity.viewId != null
++
++        /** True only when [provided] names the one complete observation the core holds.
++         *  Absent, rotated or revoked tickets all read as stale: zero injection. */
++        internal fun ticketOk(stored: String?, provided: String?): Boolean =
++            stored != null && provided != null && stored.length == provided.length &&
++                java.security.MessageDigest.isEqual(stored.toByteArray(), provided.toByteArray())
++
++        /** rev-2 clients self-identify on every non-release request; anything else is a
++         *  version that predates the mandatory identity fields: refuse up front. */
++        internal fun revisionOk(clientRev: String?): Boolean = clientRev == Proto.REVISION
++
++        /** The release receipt rule. Only the live owner triggers the actual release;
++         *  an owner already released (tombstoned) is re-confirmed idempotently — a lost
++         *  ack converges instead of retrying forever. Anyone else never releases, and
++         *  [release] is not even invoked against a live owner's resources. */
++        internal fun releaseConfirmed(
++            liveOwner: String?, lastReleased: String?, requester: String, release: () -> Boolean,
++        ): Boolean = (liveOwner == requester && release()) || requester == lastReleased
++
++        /** One cleanup step: the reference is dropped only after its own release
++         *  succeeded. A throwing release keeps the reference so the next attempt by
++         *  the same owner retries a real cleanup instead of finding nothing and
++         *  faking success. */
++        internal fun cleanupStep(release: () -> Unit, clear: () -> Unit): Boolean =
++            try {
++                release(); clear(); true
++            } catch (_: Throwable) {
++                false
++            }
++
+         private val PACKAGE = Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+")
+         private val FLAG_NAMES = listOf(
+             "PUBLIC", "OWN_CONTENT_ONLY", "SUPPORTS_TOUCH", "DESTROY_CONTENT_ON_REMOVAL",
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt
+index 8015dc13..9ad254ff 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt
+@@ -15,7 +15,13 @@ import java.io.OutputStream
+ // accepts only this fixed verb set — no shell commands, paths or display ids from callers.
+ 
+ object Proto {
+-    const val REVISION = "dsh-vdisplay-1"
++    /**
++     * dsh-vdisplay-2 breaks dsh-vdisplay-1 on purpose: actions now carry [CLIENT_REV] and
++     * [OBS_TICKET], observations carry an [OBS_TICKET] ticket, and [PARTIAL] only ever means
++     * an incomplete collection (display truncation is [TRUNCATED]). Handshake and per-request
++     * checks reject the older revision by string equality.
++     */
++    const val REVISION = "dsh-vdisplay-2"
+ 
+     // request keys
+     const val OP = "op"
+@@ -29,6 +35,17 @@ object Proto {
+     const val EXPECT_ROLE = "expectRole"
+     const val EXPECT_LABEL = "expectLabel"
+     const val EXPECT_VIEW_ID = "expectViewId"
++    /** tap/type only: the display and the application window the element was read from. */
++    const val EXPECT_DISPLAY = "expectDisplay"
++    const val EXPECT_WINDOW = "expectWindow"
++    /**
++     * A random, single-use observation ticket: minted by the core for each complete
++     * collection, echoed by every action. A mismatched or missing ticket fails before
++     * any injection. Absent from partial reads and secure screens.
++     */
++    const val OBS_TICKET = "obsTicket"
++    /** Every request carries the client's [REVISION]; the core rejects any other value. */
++    const val CLIENT_REV = "clientRev"
+     const val TEXT = "text"
+     const val SUBMIT = "submit"
+ 
+@@ -90,6 +107,34 @@ object Proto {
+     const val ACCEPTED = "accepted"
+     const val READBACK = "readback"
+     const val COUNT = "n"
++    /** Element count before the 120-line truncation, sent when the list was cut. */
++    const val TOTAL = "total"
++    /** The observed application window's accessibility id, for [EXPECT_WINDOW] round-trips. */
++    const val WINDOW = "window"
++    /**
++     * The observation was incomplete (tree read failed, or the 600-node scan budget or the
++     * 120-line limit cut it). With no elements at all this means "nothing is known": the
++     * receiver must drop its cached numbers instead of treating the screen as empty.
++     */
++    const val PARTIAL = "partial"
++    /**
++     * With [ERROR]: a write action reached the app or the input pipeline before failing, so
++     * its outcome is unknown — the receiver must drop its cached numbers and never replay it.
++     */
++    const val DISPATCHED = "dispatched"
++    /**
++     * With [COUNT]: the complete tree carried more elements than the display cap, so only
++     * the first 120 ids are listed ([TOTAL] holds the real count). Distinct from [PARTIAL]:
++     * the listed numbers are fully operable; the cap is display-only.
++     */
++    const val TRUNCATED = "truncated"
++    /**
++     * Reply to OP_RELEASE: true only when the request's owner matched the live task
++     * owner AND the display resources were released (or there was nothing to release
++     * for a stale caller). False means the release failed — the caller must surface
++     * a pending cleanup instead of assuming the display is gone.
++     */
++    const val RELEASED = "released"
+     // parallel element arrays (index i ↔ element id i+1)
+     const val A_ROLE = "role"
+     const val A_LABEL = "label"
+@@ -174,6 +219,8 @@ object Reasons {
+         // l10n:keep privileged protocol
+         "displayReleaseFailed" -> "未收到后台屏资源释放的完整回执"
+         // l10n:keep privileged protocol
++        "releaseIdentityMismatch" -> "释放请求不属于当前任务（可能来自已结束的旧任务），未释放；如屏幕资源未回收请重新连接后重试"
++        // l10n:keep privileged protocol
+         "displayMissing" -> "本次任务还没有后台屏，请先启动目标应用"
+         // l10n:keep privileged protocol
+         "displayTargetChanged" -> "后台屏前台任务不属于目标应用，未继续操作"
+@@ -182,6 +229,14 @@ object Reasons {
+         // l10n:keep privileged protocol
+         "staleSnapshot" -> "后台屏快照已过期，请重新观察后再操作"
+         // l10n:keep privileged protocol
++        "observationStale" -> "后台屏观测已失效（屏幕已变化或观测不完整），请重新观察后再操作；不要重复未确认的动作"
++        // l10n:keep privileged protocol
++        "incompleteTree" -> "后台屏控件树读取不完整，无法安全核对目标身份；请重新观察，本次未注入任何动作"
++        // l10n:keep privileged protocol
++        "identityInsufficient" -> "该目标缺少可核对的稳定身份（空文本且无 viewId），不能安全写入；请改选有文本或 viewId 的目标"
++        // l10n:keep privileged protocol
++        "revisionMismatch" -> "后台屏协议版本不匹配，请重启不打扰模式后再试"
++        // l10n:keep privileged protocol
+         "elementMissing" -> "该元素已不在后台屏当前界面上"
+         // l10n:keep privileged protocol
+         "textUnsupported" -> "此输入框不支持直接写入文字"
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
+index e64f11b3..f71c8334 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
+@@ -93,7 +93,12 @@ object GuestSetup {
+         return file
+     }
+ 
+-    /** Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the marker. */
++    /**
++     * Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the
++     * marker. Returns false when a real failure (unreadable existing file, missing
++     * directory, unwritable target) prevented the write, so callers can surface it instead
++     * of claiming the guest briefing is in place; a user-owned file still returns true.
++     */
+     fun writeAgentsMd(
+         rootfs: File,
+         phoneStorage: Boolean,
+@@ -101,10 +106,10 @@ object GuestSetup {
+         visualReplies: Boolean = true,
+         directEngine: Boolean = false,
+         rootRuntime: Boolean = false,
+-    ) {
+-        try {
++    ): Boolean {
++        return try {
+             val file = File(rootfs, "root/.dsh/AGENTS.md")
+-            if (file.exists() && !file.readText().startsWith(AGENTS_MARKER)) return
++            if (file.exists() && !file.readText().startsWith(AGENTS_MARKER)) return true
+             // The root runtime shares the upstream template; only the environment bullet changes.
+             val environment = if (rootRuntime) {
+                 AGENTS_MD
+@@ -135,8 +140,12 @@ object GuestSetup {
+                     else "\$DSH_HOME/dsh-app/diagnostics.md",
+                 )
+             file.parentFile?.mkdirs()
+-            if (!file.exists() || file.readText() != text) file.writeText(text)
++            // Same content does not mean the file is still ours to manage: an owner or
++            // mode error must surface here, not hide behind the content-compare fast path.
++            if (!file.exists() || file.readText() != text || !file.canWrite()) file.writeText(text)
++            true
+         } catch (_: Exception) {
++            false
+         }
+     }
+ 
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/LastKnownGood.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/LastKnownGood.kt
+index 8d2c6b69..5323f5b9 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/LastKnownGood.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/LastKnownGood.kt
+@@ -16,6 +16,21 @@ data class ProfileSnapshot(
+     val patch: String?,
+ )
+ 
++/** One read of the main profile on disk, with the failure kept explicit for Root600. */
++sealed class LkgDisk {
++    /** The profile is there and parsed. */
++    data class Ok(val snapshot: ProfileSnapshot) : LkgDisk()
++
++    /** `package.json` does not exist yet — DSH has not created the profile. */
++    object Missing : LkgDisk()
++
++    /** `package.json` exists but does not parse. */
++    data class Corrupt(val cause: String) : LkgDisk()
++
++    /** `package.json` exists but cannot be read (for example permission denied under Root600). */
++    data class Unreadable(val cause: String) : LkgDisk()
++}
++
+ /**
+  * What restoring the last good snapshot changes in the current profile: the bundle list
+  * goes back to the snapshot's, minus packages uninstalled or upgraded since (an upgraded package
+@@ -77,18 +92,39 @@ data class LkgPlan(
+ /**
+  * The last good plugin set of profile `web`, kept outside the rootfs in
+  * `filesDir/runtime/lkg/lkg.json` and recorded after each healthy two-minute normal run.
++ *
++ * Reads, restores and the settings-layer replacement all go through [RuntimeFileAccess]
++ * (the root shell under Root600, plain files under proot) and share the writer lock
++ * DSH itself takes on `package.json` (`ProfileLock`, mirroring `dsh-atomic-write`).
+  */
+ object LastKnownGood {
+     class Record(val at: Long, val snapshot: ProfileSnapshot)
+ 
++    private const val PKG_NAME = "package.json"
++    private const val PATCH_NAME = "cordis.patch.yml"
++
+     fun webDir(rootfs: File): File = File(rootfs, "root/.dsh/profiles/web")
+ 
+-    /** The main profile as it is now; null before DSH has created it. */
+-    fun read(rootfs: File): ProfileSnapshot? {
+-        val dir = webDir(rootfs)
+-        val pkg = File(dir, "package.json")
+-        if (!pkg.isFile) return null
+-        return parse(JSONObject(pkg.readText()), dir)
++    /**
++     * The main profile as it is now, with the outcome kept explicit: [LkgDisk.Missing]
++     * before DSH has created it, [LkgDisk.Corrupt] when `package.json` does not parse,
++     * [LkgDisk.Unreadable] when an existing file cannot be read (permission denied
++     * under Root600).
++     */
++    internal fun readDetailed(files: RuntimeFileAccess, rootfs: File): LkgDisk {
++        val pkg = files.file(File(webDir(rootfs), PKG_NAME))
++        if (!pkg.isFile) return LkgDisk.Missing
++        val text = try {
++            files.readText(pkg)
++        } catch (e: Exception) {
++            return LkgDisk.Unreadable(e.message ?: "package.json unreadable")
++        }
++        val json = try {
++            JSONObject(text)
++        } catch (e: Exception) {
++            return LkgDisk.Corrupt(e.message ?: "package.json unparsable")
++        }
++        return LkgDisk.Ok(parse(files, json, webDir(rootfs)))
+     }
+ 
+     /**
+@@ -112,7 +148,7 @@ object LastKnownGood {
+         return true
+     }
+ 
+-    private fun parse(json: JSONObject, dir: File): ProfileSnapshot {
++    private fun parse(files: RuntimeFileAccess, json: JSONObject, dir: File): ProfileSnapshot {
+         val bundles = json.optJSONObject("dsh")?.optJSONObject("profile")?.optJSONArray("bundles").strings()
+         val depsJson = json.optJSONObject("dependencies")
+         val deps = LinkedHashSet<String>()
+@@ -120,14 +156,14 @@ object LastKnownGood {
+         val versions = LinkedHashMap<String, String>()
+         for (name in deps) {
+             val version = try {
+-                JSONObject(File(dir, "node_modules/$name/package.json").readText()).optString("version")
++                JSONObject(files.readText(files.file(File(dir, "node_modules/$name/package.json")))).optString("version")
+             } catch (_: Exception) {
+                 null
+             }
+             if (!version.isNullOrEmpty()) versions[name] = version
+         }
+-        val patchFile = File(dir, "cordis.patch.yml")
+-        val patch = if (patchFile.isFile) patchFile.readText() else null
++        val patchFile = files.file(File(dir, PATCH_NAME))
++        val patch = if (patchFile.isFile) files.readText(patchFile) else null
+         return ProfileSnapshot(bundles, deps, versions, patch)
+     }
+ 
+@@ -166,68 +202,52 @@ object LastKnownGood {
+     }
+ 
+     /**
+-     * Applies [LkgPlan.of] to the main profile under DSH's `package.json.lock`. The settings
+-     * layer being replaced is kept as `cordis.patch.yml.bak-<stamp>`.
++     * Applies [LkgPlan.of] to the main profile under DSH's `package.json.lock`
++     * ([ProfileLock], the same file DSH's plugin manager locks before it touches this
++     * profile). The settings layer being replaced is kept as `cordis.patch.yml.bak-<stamp>`,
++     * written through the same root-aware seam; a held lock makes this throw [busyConfig]
++     * after [lockWaitMs] instead of writing.
+      */
+-    fun restore(
+-        rootfs: File, lkg: ProfileSnapshot, stamp: String,
++    internal fun restore(
++        files: RuntimeFileAccess,
++        rootfs: File,
++        lkg: ProfileSnapshot,
++        stamp: String,
+         missingConfig: String = "找不到主配置 profiles/web/package.json", // l10n:keep test default
+         busyConfig: String = "插件配置正被别的程序修改，稍后再试", // l10n:keep test default
++        setPrivateMode: (File) -> Boolean = RootProfileIo::setPrivateMode,
++        lockWaitMs: Long = ProfileLock.DEFAULT_WAIT_MS,
++        pid: () -> Long = ProfileLock::currentPid,
++        alive: (Long) -> Boolean = { ProfileLock.isAlive(it) },
++        sleep: (Long) -> Unit = Thread::sleep,
+     ): LkgPlan {
+         val dir = webDir(rootfs)
+-        val pkg = File(dir, "package.json")
++        val pkg = files.file(File(dir, PKG_NAME))
+         if (!pkg.isFile) throw IllegalStateException(missingConfig)
+-        return withLock(pkg, busyConfig) {
+-            val json = JSONObject(pkg.readText())
+-            val plan = LkgPlan.of(lkg, parse(json, dir))
++        return ProfileLock.withLock(files, pkg, busyConfig, waitMs = lockWaitMs, pid = pid, alive = alive, sleep = sleep) {
++            val json = JSONObject(files.readText(pkg))
++            val plan = LkgPlan.of(lkg, parse(files, json, dir))
+             if (plan.bundlesChanged) {
+                 val dsh = json.optJSONObject("dsh") ?: JSONObject().also { json.put("dsh", it) }
+                 val profile = dsh.optJSONObject("profile") ?: JSONObject().also { dsh.put("profile", it) }
+                 profile.put("bundles", JSONArray(plan.target))
+                 // Android's org.json escapes every '/' as "\/"; undo that so the file stays as DSH writes it.
+-                SafeMode.writeAtomic(pkg, json.toString(2).replace("\\/", "/") + "\n")
++                RootProfileIo.atomicReplace(files, pkg, json.toString(2).replace("\\/", "/") + "\n", setPrivateMode)
+             }
+             if (plan.patchChanged) {
+-                val patchFile = File(dir, "cordis.patch.yml")
+-                if (patchFile.isFile) patchFile.copyTo(File(dir, "cordis.patch.yml.bak-$stamp"), overwrite = true)
++                val patchFile = files.file(File(dir, PATCH_NAME))
++                if (patchFile.isFile) {
++                    val previous = files.readText(patchFile)
++                    RootProfileIo.atomicReplace(files, files.file(File(dir, "$PATCH_NAME.bak-$stamp")), previous, setPrivateMode)
++                }
+                 val text = lkg.patch
+-                if (text != null) SafeMode.writeAtomic(patchFile, text) else patchFile.delete()
++                if (text != null) RootProfileIo.atomicReplace(files, patchFile, text, setPrivateMode)
++                else files.delete(patchFile, recursive = false)
+             }
+             plan
+         }
+     }
+ 
+-    /**
+-     * DSH's writer lock (`dsh-atomic-write`): a sibling `<file>.lock` created exclusively,
+-     * holding the writer's pid; a lock whose pid no longer exists is taken over.
+-     */
+-    private fun <T> withLock(file: File, busyConfig: String, block: () -> T): T {
+-        val lock = File(file.path + ".lock")
+-        val deadline = System.currentTimeMillis() + 3000
+-        while (true) {
+-            if (lock.createNewFile()) {
+-                break
+-            }
+-            val holder = try {
+-                lock.readText().trim().toIntOrNull()
+-            } catch (_: Exception) {
+-                null
+-            }
+-            if (holder != null && !File("/proc/$holder").exists()) {
+-                lock.delete()
+-                continue
+-            }
+-            if (System.currentTimeMillis() > deadline) throw IllegalStateException(busyConfig)
+-            Thread.sleep(50)
+-        }
+-        try {
+-            lock.writeText("${android.os.Process.myPid()}\n")
+-            return block()
+-        } finally {
+-            lock.delete()
+-        }
+-    }
+-
+     private fun JSONArray?.strings(): List<String> {
+         if (this == null) return emptyList()
+         val out = ArrayList<String>(length())
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootProfileIo.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootProfileIo.kt
+index 81b1ca08..3b5d29a3 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootProfileIo.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootProfileIo.kt
+@@ -13,6 +13,8 @@ import java.io.File
+ internal object RootProfileIo {
+     private const val RELATIVE_DIR = "root/.dsh/profiles/web"
+     private const val PATCH_NAME = "cordis.patch.yml"
++    /** Every main-profile mutation shares the writer lock DSH itself takes on `package.json`. */
++    private const val PKG_NAME = "package.json"
+ 
+     fun readMainProfilePatch(context: Context, rootfs: File): String? =
+         openRootFileAccess(context).use { read(it, rootfs) }
+@@ -27,38 +29,68 @@ internal object RootProfileIo {
+         openRootFileAccess(context).use { write(it, rootfs, content) }
+ 
+     /**
+-     * Atomically replaces the settings layer through a same-directory temporary
+-     * file; a failed step leaves the original untouched. The temporary file is
+-     * created empty and set to mode 0600 before content is written, so a failed
+-     * mode change never exposes the bytes. [setPrivateMode] is injectable for
+-     * tests; on device it runs chmod through the already-selected root shell
+-     * bound to the [com.topjohnwu.superuser.io.SuFile].
++     * Atomically replaces the settings layer under the shared writer lock
++     * (`package.json.lock`, the same file DSH's `dsh-atomic-write` takes before it
++     * touches this profile), so the patch writer, a restore and the engine's own
++     * plugin manager cannot interleave. A held lock makes this return false after
++     * [lockWaitMs]; a failed step leaves the original untouched. [setPrivateMode]
++     * is injectable for tests; on device it runs chmod through the already-selected
++     * root shell bound to the [com.topjohnwu.superuser.io.SuFile]. The temporary
++     * file is resolved through [RuntimeFileAccess.file], keeping its whole
++     * lifecycle on the same Root/Plain backend as [target].
+      */
+     fun write(
+         files: RuntimeFileAccess,
+         rootfs: File,
+         content: String,
+         setPrivateMode: (File) -> Boolean = ::setPrivateMode,
++        lockWaitMs: Long = ProfileLock.DEFAULT_WAIT_MS,
++        pid: () -> Long = ProfileLock::currentPid,
++        alive: (Long) -> Boolean = { ProfileLock.isAlive(it) },
+     ): Boolean {
+         val dir = files.file(File(rootfs, RELATIVE_DIR))
+-        val file = files.file(File(dir, PATCH_NAME))
+         if (!dir.isDirectory) return false
+-        val tmp = files.file(File(dir, "$PATCH_NAME.dsh-app-tmp"))
+-        try {
+-            if (tmp.exists() && !files.delete(tmp, recursive = false)) return false
+-            if (!tmp.createNewFile()) return false
+-            if (!setPrivateMode(tmp)) {
+-                files.delete(tmp, recursive = false)
+-                return false
++        return try {
++            ProfileLock.withLock(files, files.file(File(dir, PKG_NAME)), "settings layer is busy", waitMs = lockWaitMs, pid = pid, alive = alive) {
++                atomicReplace(files, files.file(File(dir, PATCH_NAME)), content, setPrivateMode)
+             }
+-            val out = if (tmp is com.topjohnwu.superuser.io.SuFile) SuFileOutputStream.open(tmp) else tmp.outputStream()
+-            out.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+-            if (!tmp.renameTo(file)) throw IllegalStateException("rename failed")
++            true
+         } catch (_: Exception) {
++            false
++        }
++    }
++
++    /**
++     * Atomically replaces [target] through a same-directory temporary file; a failed
++     * step leaves the original untouched and throws, so callers can tell a busy lock
++     * from an I/O failure. The temporary file is created empty and set to mode 0600
++     * before content is written, so a failed mode change never exposes the bytes, and
++     * a crash before the rename leaves the stale temporary for the next write to clean.
++     */
++    internal fun atomicReplace(
++        files: RuntimeFileAccess,
++        target: File,
++        content: String,
++        setPrivateMode: (File) -> Boolean = ::setPrivateMode,
++    ) {
++        // Resolve the temporary through the same access seam as [target]:
++        // under the Root backend this is a SuFile (shell-backed) and under the
++        // plain backend a plain file, so its exists/create/chmod/rename never
++        // bypass the backend — a raw `File(parent, name)` would perform
++        // app-uid filesystem calls on the rootfs path and fail under Root 600.
++        val tmp = files.file(File(target.parentFile, target.name + ".dsh-app-tmp"))
++        try {
++            if (tmp.exists() && !files.delete(tmp, recursive = false)) {
++                throw IllegalStateException("could not remove the stale temporary file ${tmp.name}")
++            }
++            if (!tmp.createNewFile()) throw IllegalStateException("could not create the temporary file ${tmp.name}")
++            if (!setPrivateMode(tmp)) throw IllegalStateException("could not set the private mode on ${tmp.name}")
++            files.writeText(tmp, content)
++            if (!tmp.renameTo(target)) throw IllegalStateException("rename failed")
++        } catch (e: Exception) {
+             runCatching { files.delete(tmp, recursive = false) }
+-            return false
++            throw e
+         }
+-        return true
+     }
+ 
+     /** Sets the newly created temporary file to owner-only read/write. */
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+index 592cc185..88a93f0d 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+@@ -403,7 +403,8 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+             val file = GuestSetup.writeDiagnostics(installer.rootfs, markdown)
+             mapOf("path" to file.absolutePath, "bytes" to file.length())
+         }
+-    } catch (_: Exception) {
++    } catch (e: Exception) {
++        log("[dsh-app] could not write the diagnostics snapshot: ${e.message}", "system")
+         null
+     }
+ 
+@@ -523,6 +524,17 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+                 if (!PhoneStorage.syncShortcut(installer.rootfs, storage)) {
+                     log("[dsh-app] could not ${if (storage) "create" else "remove"} the phone storage shortcut in the guest home; the directory may be root-owned", "system")
+                 }
++                // Root installs give /opt to the archive identity (0755), so the app
++                // can no longer create its own overlay directory; prepare exactly that
++                // one directory (phone / session-search / sign-in / voice / suenv all
++                // live under it). Plain runtimes are untouched: app owns everything.
++                if (BuildConfig.ROOT_RUNTIME &&
++                    !withProfileFiles {
++                        it.ensureAppOwnedDir(File(installer.rootfs, "opt/dsh-app"), appUid().toLong(), appGid().toLong())
++                    }
++                ) {
++                    log("[dsh-app] could not prepare the guest overlay directory; app overlays may be unavailable", "system")
++                }
+                 // Phone control: bridge up and guest files written before DSH starts; off in safe mode.
+                 val phone = PhoneControl.get(app).prepareLaunch(installer.rootfs, safe) { log(it, "system") }
+                 if (!safe && !SessionSearchGuest.writeFiles(installer.rootfs)) {
+@@ -545,11 +557,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+                     bootProfile = null
+                     log("[dsh-app] safe mode: booting profile ${SafeMode.PROFILE} rebuilt from the web template, plugins off", "system")
+                 } else {
+-                    bootProfile = try {
+-                        LastKnownGood.read(installer.rootfs)
+-                    } catch (_: Exception) {
+-                        null
+-                    }
++                    bootProfile = readLkgSnapshot()
+                 }
+                 // Stopped (or started again) while this was queued: launching now would leave an orphan.
+                 if (stopGen >= gen || gen != runGen) {
+@@ -563,7 +571,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+                 timeline.spawned()
+                 val direct = directEngine()
+                 p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed) { actualDirect ->
+-                    GuestSetup.writeAgentsMd(installer.rootfs, storage, phone, pendingVisualReplies, actualDirect, BuildConfig.ROOT_RUNTIME)
++                    if (!GuestSetup.writeAgentsMd(installer.rootfs, storage, phone, pendingVisualReplies, actualDirect, BuildConfig.ROOT_RUNTIME)) {
++                        log("[dsh-app] could not write the guest AGENTS.md; the engine keeps its previous instructions", "system")
++                    }
+                 }
+                 if (phone) PhoneControl.get(app).launched(p.phoneMounted)
+             } catch (e: Throwable) {
+@@ -784,11 +794,12 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         worker.execute {
+             val result: Map<String, Any?> = try {
+                 val lkg = LastKnownGood.load(lkgFile)
+-                val current = LastKnownGood.read(installer.rootfs)
+-                if (lkg == null || current == null) {
+-                    mapOf("available" to false, "at" to lkg?.at)
++                val current = lkgDisk()
++                val failure = (current as? LkgDisk.Corrupt)?.cause ?: (current as? LkgDisk.Unreadable)?.cause
++                if (lkg == null || current !is LkgDisk.Ok) {
++                    mapOf("available" to false, "at" to lkg?.at) + if (failure != null) mapOf("error" to failure) else emptyMap()
+                 } else {
+-                    LkgPlan.of(lkg.snapshot, current).toMap() + mapOf("available" to true, "at" to lkg.at)
++                    LkgPlan.of(lkg.snapshot, current.snapshot).toMap() + mapOf("available" to true, "at" to lkg.at)
+                 }
+             } catch (e: Exception) {
+                 mapOf("available" to false, "error" to e.message)
+@@ -805,7 +816,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         worker.execute {
+             try {
+                 val lkg = LastKnownGood.load(lkgFile) ?: throw IllegalStateException(AppStrings.get(app, R.string.safe_no_good_config))
+-                val plan = LastKnownGood.restore(installer.rootfs, lkg.snapshot, SafeMode.stamp(),
++                val plan = restoreLkg(lkg.snapshot, SafeMode.stamp(),
+                     AppStrings.get(app, R.string.safe_config_missing), AppStrings.get(app, R.string.safe_config_busy))
+                 log(
+                     "[dsh-app] restored the last good plugin set from ${SafeMode.formatTime(lkg.at)}: " +
+@@ -842,6 +853,29 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         }
+     }
+ 
++    /** Main-profile file access: the root shell under Root600, plain files under proot. */
++    private fun <T> withProfileFiles(block: (RuntimeFileAccess) -> T): T =
++        if (BuildConfig.ROOT_RUNTIME) openRootFileAccess(app).use(block)
++        else PlainRuntimeFileAccess.use(block)
++
++    /** One main-profile read through [withProfileFiles], with the failure kept explicit. */
++    private fun lkgDisk(): LkgDisk = withProfileFiles { files ->
++        LastKnownGood.readDetailed(files, installer.rootfs)
++    }
++
++    /** The main profile as it is now; null when missing, corrupt or unreadable — the boot-time shape. */
++    private fun readLkgSnapshot(): ProfileSnapshot? = try {
++        (lkgDisk() as? LkgDisk.Ok)?.snapshot
++    } catch (_: Exception) {
++        null
++    }
++
++    /** Applies the last good snapshot under the shared writer lock, through the same seam. */
++    private fun restoreLkg(snapshot: ProfileSnapshot, stamp: String, missingConfig: String, busyConfig: String): LkgPlan =
++        withProfileFiles { files ->
++            LastKnownGood.restore(files, installer.rootfs, snapshot, stamp, missingConfig, busyConfig)
++        }
++
+     /** Home-level files that would also break the safe profile. */
+     fun safePreflight(onDone: (List<Map<String, Any?>>) -> Unit) {
+         worker.execute {
+@@ -849,7 +883,8 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+                 SafeMode.preflight(installer.rootfs, AppStrings.get(app, R.string.safe_patch_hazard)) { names ->
+                     AppStrings.get(app, R.string.safe_env_hazard, names.joinToString(if (AppStrings.isEnglish(app)) ", " else "、"))
+                 }.map { it.toMap() }
+-            } catch (_: Exception) {
++            } catch (e: Exception) {
++                log("[dsh-app] safe-mode preflight could not inspect the guest: ${e.message}", "system")
+                 emptyList()
+             }
+             main.post { onDone(hazards) }
+@@ -934,7 +969,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     /** Bundles enabled or upgraded since the last good run: the first suspects of a new failure. */
+     private fun recentChanges(): List<String> = try {
+         val lkg = LastKnownGood.load(lkgFile)
+-        val current = bootProfile ?: LastKnownGood.read(installer.rootfs)
++        val current = bootProfile ?: readLkgSnapshot()
+         if (lkg == null || current == null) {
+             emptyList()
+         } else {
+@@ -1029,7 +1064,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         if (!runSafe) {
+             // First boot creates the profile after startProcess reads it. Capture it before
+             // RUNNING lets the app change it; a later disk read would not describe this boot.
+-            bootProfile = LastKnownGood.bootedAtReady(bootProfile) { LastKnownGood.read(installer.rootfs) }
++            bootProfile = LastKnownGood.bootedAtReady(bootProfile) { readLkgSnapshot() }
+         }
+         if (!runSafe) healthyAt = System.currentTimeMillis() + SafePolicy.HEALTHY_MS
+         log("[dsh-app] DSH is listening at $baseUrl${if (runSafe) " (safe mode)" else ""}", "system")
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
+index 18dd9b96..e54c0650 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
+@@ -4,6 +4,7 @@ import android.content.Context
+ import android.content.res.AssetManager
+ import com.topjohnwu.superuser.io.SuFile
+ import com.topjohnwu.superuser.io.SuFileInputStream
++import com.topjohnwu.superuser.io.SuFileOutputStream
+ import io.github.ccch1mneyyy.dsh_app.R
+ import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
+ import java.io.File
+@@ -90,7 +91,18 @@ class RuntimeInstaller(
+                 }
+             }
+             timed("extract") {
+-                val extractor = TarExtractor(staging, progress)
++                val extractor = TarExtractor(
++                    staging,
++                    applyOwner = { file, uid, gid ->
++                        // Root installs must land with the archive's numeric ownership; a failed
++                        // chown aborts the install so a bad candidate is never activated. Plain
++                        // installs have no [files] handle and keep the legacy no-op behavior.
++                        if (files != null && !files.chown(file, uid, gid)) {
++                            throw IllegalStateException("could not set numeric ownership on ${file.path}")
++                        }
++                    },
++                    onProgress = progress,
++                )
+                 if (manifest.rootfsAsset.endsWith(".xz") && assetBytes > 0) {
+                     val decoded = ParallelXZInputStream.open(
+                         { AssetSeekableInputStream(context.assets.openFd(assetPath)) }, progress,
+@@ -153,6 +165,71 @@ internal interface RuntimeFileAccess : AutoCloseable {
+     fun isSymlink(file: File): Boolean
+     fun delete(file: File, recursive: Boolean): Boolean
+     fun readText(file: File): String
++
++    /** Writes UTF-8 content, creating or truncating [file]. */
++    fun writeText(file: File, content: String) {
++        file.writeText(content)
++    }
++
++    /**
++     * Creates [file] with [content] (UTF-8, mode 0600 where supported) in one exclusive
++     * step, returning false when it already exists — the app-side counterpart of DSH's
++     * `fs.writeFileSync(lock, …, {flag: "wx", mode: 0o600})`.
++     */
++    fun createExclusive(file: File, content: String): Boolean {
++        val options = java.util.LinkedHashSet<java.nio.file.StandardOpenOption>()
++        options.add(java.nio.file.StandardOpenOption.CREATE_NEW)
++        options.add(java.nio.file.StandardOpenOption.WRITE)
++        val bytes = java.nio.ByteBuffer.wrap(content.toByteArray(Charsets.UTF_8))
++        return try {
++            try {
++                java.nio.file.Files.newByteChannel(
++                    file.toPath(), options,
++                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
++                        java.util.HashSet(
++                            listOf(
++                                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
++                                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
++                            ),
++                        ),
++                    ),
++                ).use { it.write(bytes.duplicate()) }
++            } catch (_: UnsupportedOperationException) {
++                // Non-POSIX file store: create exclusively without the mode hint.
++                java.nio.file.Files.newByteChannel(file.toPath(), options).use { it.write(bytes.duplicate()) }
++            }
++            true
++        } catch (_: java.nio.file.FileAlreadyExistsException) {
++            false
++        }
++    }
++
++    /**
++     * Sets numeric ownership through this backend. The default is false: plain
++     * (proot) installs cannot chown and keep the extracted state, so legacy
++     * behavior is an explicit no-op rather than a silent failure.
++     */
++    fun chown(file: File, uid: Long, gid: Long): Boolean = false
++
++    /**
++     * Prepares [file] as a directory the app itself can write into (mode 0755,
++     * owned by [uid]/[gid]) through this backend. The plain backend already owns
++     * everything it creates, so the default is a plain mkdir that also accepts a
++     * pre-existing directory; a false return means the app's overlay writers will
++     * visibly degrade (title-only search, no sign-in, no voice, no phone tools).
++     */
++    fun ensureAppOwnedDir(file: File, uid: Long, gid: Long): Boolean {
++        return file.isDirectory || file.mkdirs()
++    }
++}
++
++/** Plain-file access for proot runtimes and tests: the identity mapping. */
++internal object PlainRuntimeFileAccess : RuntimeFileAccess {
++    override fun file(file: File): File = file
++    override fun isSymlink(file: File): Boolean = java.nio.file.Files.isSymbolicLink(file.toPath())
++    override fun delete(file: File, recursive: Boolean): Boolean = if (recursive) file.deleteRecursively() else file.delete()
++    override fun readText(file: File): String = file.readText()
++    override fun close() {}
+ }
+ 
+ internal fun openRootFileAccess(context: Context): RuntimeFileAccess {
+@@ -170,10 +247,83 @@ internal fun openRootFileAccess(context: Context): RuntimeFileAccess {
+         override fun readText(file: File): String =
+             SuFileInputStream.open(this.file(file)).bufferedReader().use { it.readText() }
+ 
++        override fun writeText(file: File, content: String) {
++            SuFileOutputStream.open(this.file(file)).use { it.write(content.toByteArray(Charsets.UTF_8)) }
++        }
++
++        override fun createExclusive(file: File, content: String): Boolean {
++            val rootFile = this.file(file) as SuFile
++            // Real O_EXCL is not reachable through SuFile (each call is its own shell job);
++            // noclobber redirection refuses an existing target in one job and umask 077
++            // lands mode 0600. The record content is pid digits supplied by ProfileLock.
++            require(content.isNotBlank() && content.all { it.isDigit() || it == '\n' }) { "lock record must be pid digits" }
++            val path = "'" + rootFile.path.replace("'", "'\\''") + "'"
++            val result = selection.shell.newJob()
++                .add("( set -o noclobber; umask 077; printf '%s\\n' ${content.trim()} > $path )")
++                .exec()
++            return result.code == 0
++        }
++
++        override fun chown(file: File, uid: Long, gid: Long): Boolean {
++            if (uid < 0 || uid > Int.MAX_VALUE || gid < 0 || gid > Int.MAX_VALUE) return false
++            val quoted = "'" + file.path.replace("'", "'\\''") + "'"
++            return selection.shell.newJob().add("chown -h '$uid:$gid' $quoted").exec().code == 0
++        }
++
++        override fun ensureAppOwnedDir(file: File, uid: Long, gid: Long): Boolean {
++            if (uid < 0 || uid > Int.MAX_VALUE || gid < 0 || gid > Int.MAX_VALUE) return false
++            // A symlink here or anywhere up the chain would make the shell follow
++            // it: refuse instead of chowning through a link to a tree-external path.
++            if (dirPathUnsafeForOwnership(file)) return false
++            val quoted = "'" + file.path.replace("'", "'\\''") + "'"
++            return selection.shell.newJob()
++                .add("mkdir -p $quoted && chown '$uid:$gid' $quoted && chmod 0755 $quoted")
++                .exec()
++                .code == 0
++        }
++
+         override fun close() = selection.close()
+     }
+ }
+ 
++/**
++ * True when [file] itself or any of its ancestors is a symlink: ownership work
++ * through such a chain would follow the link and touch a resource outside the
++ * runtime tree, so callers must refuse instead.
++ */
++internal fun dirPathUnsafeForOwnership(file: File): Boolean {
++    var current: File = file
++    while (true) {
++        if (Files.isSymbolicLink(current.toPath())) return true
++        current = current.parentFile ?: return false
++    }
++}
++
++/** The app's numeric uid for ownership transfers; -1 when nothing resolves. */
++internal fun appUid(): Int = try {
++    android.os.Process.myUid()
++} catch (_: Throwable) {
++    procIdField("Uid")
++}
++
++/**
++ * The app's numeric gid, read independently of the uid (they are not assumed
++ * equal); -1 when nothing resolves.
++ */
++internal fun appGid(): Int = try {
++    android.system.Os.getgid()
++} catch (_: Throwable) {
++    procIdField("Gid")
++}
++
++private fun procIdField(field: String): Int = try {
++    java.io.File("/proc/self/status").readLines()
++        .firstOrNull { it.startsWith(field) }
++        ?.trim()?.split(Regex("\\s+"))?.getOrNull(1)?.toInt() ?: -1
++} catch (_: Throwable) {
++    -1
++}
++
+ private fun File.asRuntimeFile(files: RuntimeFileAccess?): File = files?.file(this) ?: this
+ 
+ private fun File.present(files: RuntimeFileAccess? = null): Boolean =
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SafeMode.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SafeMode.kt
+index e4e5778c..50445f77 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SafeMode.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SafeMode.kt
+@@ -213,7 +213,10 @@ object SafeMode {
+             var target = File(file.parentFile, "${file.name}.off-$stamp")
+             var n = 1
+             while (target.exists()) target = File(file.parentFile, "${file.name}.off-$stamp-${n++}")
+-            if (file.renameTo(target)) moved += path to (path.substringBeforeLast('/') + "/" + target.name)
++            // A rename that silently does nothing would leave the hazard in place while
++            // the briefing claims it was moved; report it instead.
++            if (!file.renameTo(target)) throw IOException("could not move $path aside")
++            moved += path to (path.substringBeforeLast('/') + "/" + target.name)
+         }
+         return moved
+     }
+@@ -258,8 +261,11 @@ object SafeMode {
+         }
+         val tool = File(bin, "dsh-app-plugins")
+         writeAtomic(tool, PLUGINS_SCRIPT)
+-        tool.setReadable(true, false)
+-        tool.setExecutable(true, false)
++        // The repair tool is the safe profile's way out; if it cannot be made runnable,
++        // the briefing points at a tool that will not run — fail the preparation loudly.
++        if (!tool.setReadable(true, false) || !tool.setExecutable(true, false)) {
++            throw IOException("could not make ${tool.path} readable and executable")
++        }
+     }
+ 
+     fun renderBriefing(b: Briefing): String = buildString {
+@@ -430,10 +436,16 @@ object SafeMode {
+ 
+     fun guestFile(rootfs: File, guestPath: String): File = File(rootfs, guestPath.removePrefix("/"))
+ 
+-    private fun readIfFile(file: File): String? = try {
+-        if (file.isFile) file.readText() else null
+-    } catch (_: Exception) {
+-        null
++    private fun readIfFile(file: File): String? {
++        if (!file.isFile) return null
++        // A file that exists but cannot be read is a real problem, not "not there":
++        // treating it as absent would silently skip a hazard and the safe profile
++        // would still break on it.
++        return try {
++            file.readText()
++        } catch (e: Exception) {
++            throw IOException("could not read ${file.path}", e)
++        }
+     }
+ 
+     /** A real directory at [dir]: a symlink or file planted there is removed first (never followed). */
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/TarExtractor.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/TarExtractor.kt
+index c090ea27..55213bc3 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/TarExtractor.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/TarExtractor.kt
+@@ -7,6 +7,7 @@ import java.io.FileOutputStream
+ import java.io.FilterInputStream
+ import java.io.IOException
+ import java.io.InputStream
++import java.nio.file.Files
+ import java.util.zip.GZIPInputStream
+ import org.tukaani.xz.XZInputStream
+ 
+@@ -16,9 +17,22 @@ import org.tukaani.xz.XZInputStream
+  * Handles ustar, GNU long names ('L'/'K') and pax headers ('x'); restores modes and
+  * symlinks; turns hardlinks into copies (no hardlinks across app storage needed).
+  * Device nodes and FIFOs are skipped: proot binds the host /dev instead.
++ * Numeric uid/gid are read from the ustar header (108/116) or pax keys and handed to
++ * [applyOwner]; the default is a no-op so plain (non-root) installs keep legacy behavior.
++ * Name strings (uname/gname) are ignored: the numeric fields are authoritative.
++ * Ownership is applied only after the whole archive is read and all modes are set:
++ * the app process must keep write access to the staging tree while it still creates
++ * children, reads hardlink sources and applies the final chmods.
++ * Each deferred record is re-checked against the filesystem right before its
++ * owner is applied: the canonical path of the record's parent directory must
++ * still be the staging root or inside it (the leaf itself is never followed),
++ * and the record's target must still exist. Anything else aborts the whole
++ * extraction loudly so an owner-incomplete candidate can never be activated.
++ * Leaf symlinks stay no-follow.
+  */
+ class TarExtractor(
+     private val root: File,
++    private val applyOwner: (file: File, uid: Long, gid: Long) -> Unit = { _, _, _ -> },
+     private val onProgress: (compressedRead: Long) -> Unit,
+ ) {
+     private class CountingStream(input: InputStream, private val onRead: (Long) -> Unit) : FilterInputStream(input) {
+@@ -45,6 +59,7 @@ class TarExtractor(
+ 
+     private val rootCanonical: String = root.canonicalPath
+     private val deferredDirModes = ArrayList<Pair<File, Int>>()
++    private val deferredOwners = ArrayList<Triple<File, Long, Long>>()
+     private val copyBuffer = ByteArray(1 shl 16)
+ 
+     fun extract(raw: InputStream, fileName: String) {
+@@ -66,6 +81,27 @@ class TarExtractor(
+         }
+         // Directory modes last, so read-only directories can still be populated.
+         for ((dir, mode) in deferredDirModes.asReversed()) chmod(dir, mode)
++        // Numeric ownership last of all, children before parents: handing a
++        // directory to its archived owner earlier would lock the app UID out of
++        // the remaining writes and reads (e.g. a 0600 file used as a hardlink
++        // source, or the final chmods above).
++        val stagingRoot = rootCanonical
++        for ((file, uid, gid) in deferredOwners.asReversed()) {
++            // Re-validate against the filesystem now: an archive or outside actor
++            // may have redefined a parent since the record was enqueued (resolve()
++            // only saw enqueue-time state). Only the parent chain is canonicalised
++            // so a legal leaf symlink stays no-follow; a re-homed parent or a
++            // vanished target aborts the whole extraction.
++            val parent = file.parentFile?.canonicalPath
++            val contained =
++                parent != null &&
++                    (parent == stagingRoot || parent.startsWith(stagingRoot + File.separator))
++            val present = file.exists() || Files.isSymbolicLink(file.toPath())
++            if (!contained || !present) {
++                throw IOException("deferred ownership record no longer valid: ${file.path}")
++            }
++            applyOwner(file, uid, gid)
++        }
+     }
+ 
+     private fun readArchive(input: InputStream) {
+@@ -75,6 +111,8 @@ class TarExtractor(
+         var paxPath: String? = null
+         var paxLink: String? = null
+         var paxSize: Long? = null
++        var paxUid: Long? = null
++        var paxGid: Long? = null
+         var zeroBlocks = 0
+         while (true) {
+             if (!readFully(input, header)) break
+@@ -91,6 +129,7 @@ class TarExtractor(
+                 'x' -> {
+                     val pax = parsePax(readString(input, size))
+                     paxPath = pax["path"]; paxLink = pax["linkpath"]; paxSize = pax["size"]?.toLongOrNull()
++                    paxUid = pax["uid"]?.toLongOrNull(); paxGid = pax["gid"]?.toLongOrNull()
+                     continue
+                 }
+                 'g' -> { skip(input, padded(size)); continue }
+@@ -99,6 +138,9 @@ class TarExtractor(
+             val link = paxLink ?: longLink ?: cString(header, 157, 100)
+             longName = null; longLink = null; paxPath = null; paxLink = null; paxSize = null
+             val mode = parseNumber(header, 100, 8).toInt() and 0xFFF
++            val uid = paxUid ?: parseNumber(header, 108, 8)
++            val gid = paxGid ?: parseNumber(header, 116, 8)
++            paxUid = null; paxGid = null
+             val target = resolve(name)
+             if (target == null) {
+                 skip(input, padded(size))
+@@ -108,11 +150,13 @@ class TarExtractor(
+                 '5' -> {
+                     target.mkdirs()
+                     deferredDirModes += target to (if (mode == 0) 0x1ED else mode) // 0755
++                    deferredOwners += Triple(target, uid, gid)
+                 }
+                 '2' -> {
+                     target.parentFile?.mkdirs()
+                     deleteIfExists(target)
+                     Os.symlink(link, target.path)
++                    deferredOwners += Triple(target, uid, gid)
+                 }
+                 '1' -> {
+                     val source = resolve(link)
+@@ -121,6 +165,7 @@ class TarExtractor(
+                     if (source != null && source.isFile) {
+                         FileInputStream(source).use { src -> FileOutputStream(target).use { src.copyTo(it, 1 shl 16) } }
+                         chmod(target, mode)
++                        deferredOwners += Triple(target, uid, gid)
+                     }
+                 }
+                 '0', '\u0000', '7' -> {
+@@ -129,6 +174,7 @@ class TarExtractor(
+                     FileOutputStream(target).use { out -> copyExactly(input, out, size) }
+                     skip(input, padded(size) - size)
+                     chmod(target, if (mode == 0) 0x1A4 else mode) // 0644
++                    deferredOwners += Triple(target, uid, gid)
+                     size = 0
+                     continue
+                 }
+diff --git a/app/android/app/src/main/res/values-zh/i18n_strings.xml b/app/android/app/src/main/res/values-zh/i18n_strings.xml
+index dbd44431..f6a249d9 100644
+--- a/app/android/app/src/main/res/values-zh/i18n_strings.xml
++++ b/app/android/app/src/main/res/values-zh/i18n_strings.xml
+@@ -269,8 +269,8 @@
+     <string name="service_running">本地 DSH 运行中</string>
+     <string name="service_stopping">正在停止…</string>
+     <string name="service_title">本地 DSH</string>
+-    <string name="service_stop_phone">停止操作</string>
+-    <string name="service_stop">停止</string>
++    <string name="service_stop_phone">停止手机操控</string>
++    <string name="service_stop">停止引擎</string>
+     <string name="service_package_checksum_failed">运行时包校验失败（sha256 不匹配），请重新安装 App</string>
+     <string name="service_storage_insufficient">存储空间不足：需要约 %1$s MB，当前可用 %2$s MB</string>
+     <!-- share -->
+diff --git a/app/android/app/src/main/res/values/i18n_strings.xml b/app/android/app/src/main/res/values/i18n_strings.xml
+index cda651a1..c474d47a 100644
+--- a/app/android/app/src/main/res/values/i18n_strings.xml
++++ b/app/android/app/src/main/res/values/i18n_strings.xml
+@@ -276,8 +276,8 @@
+     <string name="service_running">Local DSH is running</string>
+     <string name="service_stopping">Stopping…</string>
+     <string name="service_title">Local DSH</string>
+-    <string name="service_stop_phone">Stop actions</string>
+-    <string name="service_stop">Stop</string>
++    <string name="service_stop_phone">Stop phone control</string>
++    <string name="service_stop">Stop engine</string>
+     <string name="service_package_checksum_failed">Runtime verification failed (SHA-256 mismatch). Reinstall the app</string>
+     <string name="service_storage_insufficient">Not enough storage: about %1$s MB needed, %2$s MB available</string>
+     <!-- share -->
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplayTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplayTest.kt
+index 170dfae4..4ff5aca3 100644
+--- a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplayTest.kt
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplayTest.kt
+@@ -46,6 +46,7 @@ class BackgroundDisplayTest {
+ 
+     private fun withLastElement(): BackgroundDisplay {
+         val display = BackgroundDisplay(
++            owner = "task:test:7",
+             channelProvider = { error("response validation must not start a connection") },
+             releaseChannelProvider = { error("response validation must not release the display") },
+         )
+@@ -62,6 +63,7 @@ class BackgroundDisplayTest {
+ 
+     @Test fun onlyBackIsSentToTheBackgroundScreen() {
+         val display = BackgroundDisplay(
++            owner = "task:test:7",
+             channelProvider = { error("a refused key must not reach the privileged channel") },
+             releaseChannelProvider = { error("a refused key must not release the background screen") },
+         )
+diff --git a/app/assets/skills/dsh-go-guide/en-04-phone-control.md b/app/assets/skills/dsh-go-guide/en-04-phone-control.md
+index e0e11222..47d93704 100644
+--- a/app/assets/skills/dsh-go-guide/en-04-phone-control.md
++++ b/app/assets/skills/dsh-go-guide/en-04-phone-control.md
+@@ -57,7 +57,7 @@ Whatever the settings, the bar closes when the reply ends.
+ 
+ - **Stop** on the floating bar, or hold the ball for a second.
+ - **Stop** on the "Operating your phone" card on the phone control page.
+-- **Stop actions** on the engine notification. **Stop** on the same notification stops the whole engine.
++- **Stop phone control** on the engine notification. **Stop engine** on the same notification stops the whole engine.
+ 
+ Stopping phone control also stops every reply in progress on this phone's engine.
+ 
+diff --git a/app/assets/skills/dsh-go-guide/zh-04-phone-control.md b/app/assets/skills/dsh-go-guide/zh-04-phone-control.md
+index 396fd830..e1130768 100644
+--- a/app/assets/skills/dsh-go-guide/zh-04-phone-control.md
++++ b/app/assets/skills/dsh-go-guide/zh-04-phone-control.md
+@@ -57,7 +57,7 @@
+ 
+ - 悬浮条上的**停止**，或按住小球 1 秒。
+ - 手机操控页「正在操作手机」卡上的**停止**。
+-- 通知栏里引擎通知上的**停止操作**。同一条通知上的**停止**会停掉整个引擎。
++- 通知栏里引擎通知上的**停止手机操控**。同一条通知上的**停止引擎**会停掉整个引擎。
+ 
+ 停止手机操控时，本机引擎上所有进行中的回复都会一起停止。
+ 
+diff --git a/app/lib/ui/shell/page_frame.dart b/app/lib/ui/shell/page_frame.dart
+index a6499089..229fc9fe 100644
+--- a/app/lib/ui/shell/page_frame.dart
++++ b/app/lib/ui/shell/page_frame.dart
+@@ -290,6 +290,7 @@ class GlassIconButton extends StatelessWidget {
+     this.grouped = true,
+     this.tier = GlassTier.chrome,
+     this.size = 44,
++    this.iconSize = 22,
+     this.badge,
+   });
+ 
+@@ -302,6 +303,9 @@ class GlassIconButton extends StatelessWidget {
+   final GlassTier tier;
+   final double size;
+ 
++  /// The glyph in it; smaller buttons in a page's own chrome shrink it.
++  final double iconSize;
++
+   /// Small widget pinned to the top-right corner (e.g. a status dot).
+   final Widget? badge;
+ 
+@@ -317,7 +321,7 @@ class GlassIconButton extends StatelessWidget {
+         grouped: grouped,
+         onTap: onPressed,
+         child: Center(
+-          child: Icon(icon, size: 22, color: enabled ? scheme.onSurface : DshColors.of(context).textDisabled),
++          child: Icon(icon, size: iconSize, color: enabled ? scheme.onSurface : DshColors.of(context).textDisabled),
+         ),
+       ),
+     );
+diff --git a/app/lib/ui/web/web_view_page.dart b/app/lib/ui/web/web_view_page.dart
+index cb6e623b..80c19255 100644
+--- a/app/lib/ui/web/web_view_page.dart
++++ b/app/lib/ui/web/web_view_page.dart
+@@ -73,10 +73,11 @@ class WebViewPage extends StatefulWidget {
+   /// the way back above its sidebar.
+   final bool dshWeb;
+ 
+-  /// With [dshWeb]: adapt the layout. Off leaves DSH Web exactly as shipped:
+-  /// at phone widths its own drawer layout keeps a leading seat in the header
+-  /// row and the handle takes it ([WebChrome.seat]); wider windows show the
+-  /// app's bar ([WebChrome.bar]).
++  /// With [dshWeb]: adapt the layout. Off leaves DSH Web's own layout alone:
++  /// at phone widths its drawer keeps a leading seat in the header row for
++  /// its sidebar opener, and the handle takes the far left of that row while
++  /// the seat moves past it ([WebChrome.seat]); wider windows show the app's
++  /// bar ([WebChrome.bar]).
+   final bool phoneLayout;
+ 
+   /// With [dshWeb]: the page to land on after the first load
+@@ -114,7 +115,9 @@ const dshWebDesktopWidth = 1024.0;
+ /// sidebar into a drawer and keeps a leading seat in its header row for the
+ /// host's button (`drawer = viewport < 768` in `dsh-client-ui-layout`; the
+ /// seat is `.leadingSeat` at top 11 / left 12, with
+-/// `--dsh-frame-leading-clearance` making room for it).
++/// `--dsh-frame-leading-clearance` making room for it). The seat holds DSH
++/// Web's own sidebar opener, so the app's back button takes the far left and
++/// the seat moves past it ([WebChrome.seat]).
+ const dshWebDrawerWidth = 768.0;
+ 
+ /// How the app's controls sit on the page.
+@@ -123,8 +126,10 @@ enum WebChrome {
+   /// or just back (DSH Web as shipped, wider than [dshWebDrawerWidth]).
+   bar,
+ 
+-  /// DSH Web as shipped, phone widths: its own layout keeps a leading seat
+-  /// in the header row, and the handle takes it — no bar of its own.
++  /// DSH Web as shipped, phone widths: its own drawer layout keeps a leading
++  /// seat in the header row for its sidebar opener, the handle takes the far
++  /// left of that row and the seat moves past it — no bar of its own, and the
++  /// page's opener stays where a finger looks for it.
+   seat,
+ 
+   /// Back and menu inside DSH Web's own header row, which makes room for
+@@ -152,10 +157,36 @@ abstract final class WebChromeMetrics {
+   static const inlineTop = 10.0;
+ 
+   /// [WebChrome.seat]: DSH Web's own leading seat in the drawer layout
+-  /// (`.leadingSeat`, top 11 / left 12 in `dsh-client-ui-layout`).
++  /// (`.leadingSeat`, top 11 / left 12 in `dsh-client-ui-layout`). What sits
++  /// in it is DSH Web's own sidebar opener — a 28px icon button
++  /// (`HeaderLeadingControls` in `dsh-client-ui-sidebar`), which the official
++  /// layout keeps clear of the page's title with
++  /// `--dsh-frame-leading-clearance: 48px` (12 + 28 + 8).
+   static const seatTop = 11.0;
+   static const seatLeft = 12.0;
+ 
++  /// [WebChrome.seat]: the official opener's button, and the gap between the
++  /// controls in that row (the official clearance, 48, is
++  /// [seatLeft] + [officialButton] + [gap]).
++  static const officialButton = 28.0;
++  static const gap = 8.0;
++
++  /// [WebChrome.seat]: the marker in that row, the page's own size there
++  /// (its sidebar opener and header icons are all 28), so it reads as one of
++  /// them rather than as a bar of its own. Its touch target is its own size,
++  /// exactly as the page's own controls in that row.
++  static const seatButton = 28.0;
++
++  /// [WebChrome.seat]: the official seat moves this far right, past the
++  /// marker — one header row, no bar of its own, and the page's opener stays
++  /// reachable instead of under the marker.
++  static const seatShift = seatButton + gap;
++
++  /// [WebChrome.seat]: where the page's title starts: past the marker, the
++  /// seat (whatever the official UI or a plugin puts in it, at the official
++  /// 28px + 8px rhythm) and the gap after them.
++  static const seatClearance = seatLeft + seatShift + officialButton + gap;
++
+   /// [WebChrome.side]: the band above the sidebar and the official icon
+   /// rail's width (`computeColumns` collapsedWidth).
+   static const band = 52.0;
+@@ -223,7 +254,7 @@ class WebPageInsets {
+       // button; the handle takes that seat, so nothing needs a bar. Wider
+       // windows have no seat (an icon rail instead): the bar holds the handle.
+       if (size.width - padding.horizontal < dshWebDrawerWidth) {
+-        const b = WebChromeMetrics.button;
++        const b = WebChromeMetrics.seatButton;
+         const top = WebChromeMetrics.seatTop;
+         return WebPageInsets(
+           chrome: WebChrome.seat,
+@@ -343,7 +374,7 @@ class WebPageInsets {
+   /// Bottom of the app's controls: content below this is fully clear.
+   double chromeBottom(EdgeInsets padding) => switch (chrome) {
+     WebChrome.bar => padding.top + WebChromeMetrics.barHeight,
+-    WebChrome.seat => padding.top + WebChromeMetrics.seatTop + WebChromeMetrics.button,
++    WebChrome.seat => padding.top + WebChromeMetrics.seatTop + WebChromeMetrics.seatButton,
+     WebChrome.inline => padding.top + WebChromeMetrics.inlineTop + WebChromeMetrics.button,
+     WebChrome.side => padding.top + band,
+   };
+@@ -365,17 +396,28 @@ class WebPageInsets {
+       WebChrome.side => 'desktop',
+       WebChrome.bar || WebChrome.seat => '',
+     };
+-    // [WebChrome.seat]: DSH Web's own drawer layout reserves 48px of leading
+-    // room in the header row for a host's button. The handle is 40 wide at
+-    // left 12 (52 in all): the reserve is widened to that, so the page's
+-    // title and actions start past the handle. The fullscreen right panel
+-    // has no reserve of its own — its tab strip starts at the panel's left
+-    // edge — so it starts past the handle too, one row, no empty band.
++    // [WebChrome.seat]: DSH Web's own drawer layout keeps its sidebar opener
++    // in a leading seat at the frame's top left (28 at 12 / 11) and clears
++    // the page's title past it with `--dsh-frame-leading-clearance` (48 =
++    // 12 + 28 + 8). The marker takes the far left (28 at 12, the same size as
++    // the page's own chrome there), so the whole official seat — its opener,
++    // and anything a plugin mounts in it — moves past the marker instead of
++    // under it; both stay in the one row DSH Web lays out. The clearance then
++    // covers marker, gap, official seat and the gap after it. The fullscreen
++    // right panel has no reserve of its own — its tab strip starts at the
++    // panel's left edge — so it starts past them too: one row, no empty band.
++    //
++    // Both seat rules name the drawer frame: that is where the official
++    // layout puts its seat, so a build that lays the seat out differently is
++    // left exactly as it is (the handle then floats over the page, as before)
++    // instead of pulling the seat to a place of the app's choosing.
+     final seat = chrome == WebChrome.seat
+-        ? ':root:root [data-slot="root"]>[class*="_frame"]'
+-              '{--dsh-frame-leading-clearance:${px(WebChromeMetrics.seatLeft + WebChromeMetrics.button)}!important}'
++        ? ':root:root [data-slot="root"]>[class*="_frame"][data-sidebar-drawer]'
++              '{--dsh-frame-leading-clearance:${px(WebChromeMetrics.seatClearance)}!important}'
++              ':root:root [data-slot="root"]>[class*="_frame"][data-sidebar-drawer]>[data-shell-leading]'
++              '{left:${px(WebChromeMetrics.seatLeft + WebChromeMetrics.seatShift)}!important}'
+               ':root:root [data-sidebar-right-panel="fullscreen"] [data-dockkit-strip]'
+-              '{padding-left:${px(WebChromeMetrics.seatLeft + WebChromeMetrics.button)}!important}'
++              '{padding-left:${px(WebChromeMetrics.seatClearance)}!important}'
+         : '';
+     final vars = [
+       '--dsh-app-inset-top:${px(layerTop)}',
+@@ -1083,15 +1125,16 @@ class _WebViewPageState extends State<WebViewPage> {
+   }
+ 
+   /// DSH Web as shipped at phone widths: its own drawer layout keeps a
+-  /// leading seat in the header row, and the handle sits in it — one mark of
+-  /// the app, no bar of its own. The seat's geometry and the room the page
+-  /// reserves for it are the official ones ([WebChromeMetrics.seatTop],
+-  /// [WebChromeMetrics.seatLeft], `--dsh-frame-leading-clearance`).
++  /// leading seat in the header row, and the marker takes the far left of
++  /// that row at the size of the page's own chrome — one mark of the app, no
++  /// bar of its own. The page's own opener in the seat moves one gap past the
++  /// marker (see the seat CSS in [WebPageInsets.script]), so both stay in the
++  /// row DSH Web lays out.
+   Widget _seatControls(EdgeInsets padding) => Positioned(
+     key: const ValueKey('web-controls-seat'),
+     left: padding.left + WebChromeMetrics.seatLeft,
+     top: padding.top + WebChromeMetrics.seatTop,
+-    child: BackdropGroup(child: _leading(WebChromeMetrics.button)),
++    child: BackdropGroup(child: _leading(WebChromeMetrics.seatButton)),
+   );
+ 
+   /// Adapted DSH Web below [dshWebDesktopWidth]: only the two buttons, left-
+@@ -1138,7 +1181,15 @@ class _WebViewPageState extends State<WebViewPage> {
+   /// The back button, or what [WebViewPage.leading] seats there instead.
+   Widget _leading(double size) =>
+       widget.leading?.call(size) ??
+-      GlassIconButton(icon: AppIcons.back, tooltip: context.l10n.commonBack, size: size, onPressed: _back);
++      GlassIconButton(
++        icon: AppIcons.back,
++        tooltip: context.l10n.commonBack,
++        // The app's own chrome takes the whole 22; a marker the size of the
++        // page's own controls shrinks the glyph with it.
++        size: size,
++        iconSize: math.min(22, size * 0.6),
++        onPressed: _back,
++      );
+ 
+   Widget _bar(BuildContext context, EdgeInsets padding) {
+     final theme = Theme.of(context);
+diff --git a/app/lib/update/checker.dart b/app/lib/update/checker.dart
+index 64b4d0b8..c9e92b56 100644
+--- a/app/lib/update/checker.dart
++++ b/app/lib/update/checker.dart
+@@ -103,7 +103,7 @@ class UpdateChecker {
+       response = await http.get(
+         endpoint.url,
+         headers: {
+-          ...endpoint.kind == EndpointKind.githubApi
++          ...endpoint.kind == EndpointKind.githubApi || endpoint.kind == EndpointKind.githubReleasesList
+               ? const {'accept': 'application/vnd.github+json', 'x-github-api-version': '2022-11-28'}
+               : const {'accept': 'application/json'},
+           ...endpoint.headers,
+@@ -135,6 +135,7 @@ class UpdateChecker {
+       final json = jsonDecode(body);
+       return switch (endpoint.kind) {
+         EndpointKind.githubApi => parseGithubRelease(json),
++        EndpointKind.githubReleasesList => parseGithubReleasesList(json),
+         EndpointKind.manifest => parseUpdateManifest(json, base: endpoint.url),
+       };
+     } on Object {
+diff --git a/app/lib/update/release.dart b/app/lib/update/release.dart
+index 11220006..2e643834 100644
+--- a/app/lib/update/release.dart
++++ b/app/lib/update/release.dart
+@@ -231,6 +231,27 @@ ReleaseInfo parseGithubRelease(Object? json) {
+   );
+ }
+ 
++/// Parses a GitHub `releases` list body into the best candidate: entries are
++/// parsed like `releases/latest` (draft releases, unparsable tags and non-object
++/// entries are skipped — they never shadow a usable one) and the newest version
++/// wins, stable or prerelease alike. Throws [FormatException] when the body
++/// isn't a list or nothing in it is usable.
++ReleaseInfo parseGithubReleasesList(Object? json) {
++  if (json is! List) throw const FormatException('release list is not a list');
++  ReleaseInfo? best;
++  for (final entry in json) {
++    final ReleaseInfo release;
++    try {
++      release = parseGithubRelease(entry);
++    } on Object {
++      continue;
++    }
++    if (best == null || release.version.isNewerThan(best.version)) best = release;
++  }
++  if (best == null) throw const FormatException('no usable release in list');
++  return best;
++}
++
+ /// Parses an `update.json` manifest ([ReleaseInfo.toManifestJson]). Relative
+ /// asset URLs resolve against [base] (the manifest's own URL); a missing URL
+ /// means the GitHub release asset for the tag. Files named anything but a
+diff --git a/app/lib/update/update_config.dart b/app/lib/update/update_config.dart
+index 4d84f284..b58b4115 100644
+--- a/app/lib/update/update_config.dart
++++ b/app/lib/update/update_config.dart
+@@ -25,10 +25,22 @@ library;
+ /// GitHub repository the releases live in.
+ const updateRepo = String.fromEnvironment('DSH_UPDATE_REPO', defaultValue: 'ccch1mneyyy/dsh-go');
+ 
++/// True when the release repository was overridden at build time (the root
++/// fork): the GitHub `releases` list is then asked before everything else, so
++/// dev/rc prereleases are discoverable alongside stable ones. The default
++/// build keeps the stable-only `releases/latest` behaviour.
++const forkRepo = String.fromEnvironment('DSH_UPDATE_REPO') != '' &&
++    String.fromEnvironment('DSH_UPDATE_REPO') != 'ccch1mneyyy/dsh-go';
++
+ /// `releases/latest` of the REST API: tag, notes, assets with sizes and
+ /// SHA-256 digests. Unauthenticated: 60 requests per hour per IP.
+ final githubLatestApi = Uri.parse('https://api.github.com/repos/$updateRepo/releases/latest');
+ 
++/// The `releases` list of the REST API: every release, stable and prerelease
++/// alike (drafts included). Fork builds ([forkRepo]) ask it before everything
++/// else — `releases/latest` never serves a prerelease.
++final githubReleasesApi = Uri.parse('https://api.github.com/repos/$updateRepo/releases');
++
+ /// The latest release's page, for "open in browser".
+ final githubReleasesPage = Uri.parse('https://github.com/$updateRepo/releases/latest');
+ 
+@@ -195,6 +207,9 @@ enum EndpointKind {
+   /// GitHub REST `releases/latest` JSON.
+   githubApi,
+ 
++/// GitHub REST `releases` list JSON (fork builds: prerelease discovery).
++githubReleasesList,
++
+   /// An `update.json` manifest (release asset or self-hosted feed).
+   manifest,
+ }
+@@ -235,12 +250,28 @@ class UpdateEndpoint {
+ /// a phone that can't reach one source stops waiting on it every time. The
+ /// API stays last even then: anonymous calls get 60 an hour per IP, shared
+ /// IPs often find them spent, and its answer carries no delta patches.
++/// A fork build (a non-default `DSH_UPDATE_REPO`) asks the GitHub `releases`
++/// list first — before the channel, the manifests and the `latest` API —
++/// because `releases/latest` serves stable releases only and would hide
++/// dev/rc prereleases; the list returns the newest usable release, stable
++/// or prerelease alike (drafts and unusable entries are skipped).
+ class UpdateSources {
+-  const UpdateSources({this.channel, this.feed, this.useGithubApi = true, this.mirrors = const [UpdateMirror.github]});
++  const UpdateSources({
++    this.channel,
++    this.feed,
++    this.useGithubApi = true,
++    this.releasesList = forkRepo,
++    this.mirrors = const [UpdateMirror.github],
++  });
+ 
+   final UpdateChannel? channel;
+   final Uri? feed;
+   final bool useGithubApi;
++
++/// Fork builds ([forkRepo]): ask the GitHub `releases` list first, so dev/rc
++/// prereleases are discoverable next to stable ones.
++final bool releasesList;
++
+   final List<UpdateMirror> mirrors;
+ 
+   List<UpdateEndpoint> metadataEndpoints({String? preferred}) {
+@@ -259,6 +290,13 @@ class UpdateSources {
+           mirrorId: null,
+           headers: channel.headers,
+         ),
++      if (releasesList && useGithubApi)
++        UpdateEndpoint(
++          id: 'api:releases',
++          kind: EndpointKind.githubReleasesList,
++          url: githubReleasesApi,
++          mirrorId: UpdateMirror.github.id,
++        ),
+       ..._preferFirst(manifests, (e) => e.id == preferred),
+       if (useGithubApi)
+         UpdateEndpoint(id: 'api', kind: EndpointKind.githubApi, url: githubLatestApi, mirrorId: UpdateMirror.github.id),
+diff --git a/app/test/update/checker_test.dart b/app/test/update/checker_test.dart
+index 361eac0c..4324d4d4 100644
+--- a/app/test/update/checker_test.dart
++++ b/app/test/update/checker_test.dart
+@@ -1,3 +1,4 @@
++import 'dart:convert';
+ import 'package:dsh_app/update/checker.dart';
+ import 'package:dsh_app/update/update_config.dart';
+ import 'package:dsh_app/update/version.dart';
+@@ -197,5 +198,73 @@ void main() {
+       final result = await UpdateChecker(http: http, sources: const UpdateSources()).check();
+       expect((result as CheckFailed).failure, CheckFailure.badResponse);
+     });
++  group('fork prerelease discovery', () {
++    const sources = UpdateSources(mirrors: _mirrors, releasesList: true);
++    const listApi = 'https://api.github.com/repos/ccch1mneyyy/dsh-go/releases';
++    String sha(String c) => 'sha256:${c * 64}';
++    Map<String, Object> entry(String tag, {bool draft = false, required String digest, required String file}) => {
++      'tag_name': tag,
++      'draft': draft,
++      'assets': [
++        {
++          'name': file,
++          'browser_download_url': 'https://github.com/ccch1mneyyy/dsh-go/releases/download/$tag/$file',
++          'size': 14,
++          'digest': digest,
++        },
++      ],
++    };
++    final releases = [
++      entry('v1.2.1', digest: sha('1'), file: 'dsh-go-1.2.1-arm64.apk'),
++      entry('v1.2.2-dev.1', digest: sha('2'), file: 'dsh-go-1.2.2-dev.1-arm64.apk'),
++      entry('v1.2.3', draft: true, digest: sha('3'), file: 'dsh-go-1.2.3-arm64.apk'),
++    ];
++
++    test('the releases list is asked first, before update.json and the API', () {
++      expect(sources.metadataEndpoints().map((e) => e.id), [
++        'api:releases',
++        'manifest:github',
++        'manifest:m1',
++        'manifest:m2',
++        'api',
++      ]);
++    });
++
++    test('a prerelease newer than stable is found through the list; drafts do not shadow it', () async {
++      final http = FakeHttp({
++        listApi: (_, _) => textResponse(jsonEncode([...releases, {'tag_name': 'roadmap', 'draft': false, 'assets': []}])),
++        _api: (_, _) => throw StateError('must not get this far'),
++        _manifest: (_, _) => throw StateError('must not get this far'),
++      });
++      final result = await UpdateChecker(http: http, sources: sources).check(installed: AppVersion.tryParse('1.2.0+7'));
++      expect(result, isA<CheckFound>());
++      expect((result as CheckFound).release.version.toString(), '1.2.2-dev.1');
++      expect(http.urls, [listApi]);
++      expect(http.requests.single.$2['accept'], 'application/vnd.github+json');
++    });
++
++    test('a stable release newer than the newest prerelease wins the list', () async {
++      final stableLast = [
++        releases[1],
++        entry('v1.2.2', digest: sha('4'), file: 'dsh-go-1.2.2-arm64.apk'),
++        {'tag_name': 'roadmap', 'draft': false, 'assets': []},
++      ];
++      final http = FakeHttp({listApi: (_, _) => textResponse(jsonEncode(stableLast))});
++      final result = await UpdateChecker(http: http, sources: sources).check(installed: AppVersion.tryParse('1.2.1'));
++      expect((result as CheckFound).release.version.toString(), '1.2.2');
++    });
++
++    test('a stale list does not hide a newer release from the manifest', () async {
++      final oldList = [entry('v1.0.9', digest: sha('9'), file: 'dsh-go-1.0.9-arm64.apk')];
++      final http = FakeHttp({
++        listApi: (_, _) => textResponse(jsonEncode(oldList)),
++        _manifest: (_, _) => textResponse(fixture('update.json')),
++      });
++      final result = await UpdateChecker(http: http, sources: sources).check(installed: AppVersion.tryParse('1.1.0'));
++      expect(result, isA<CheckFound>());
++      expect((result as CheckFound).release.version.toString(), '1.2.0+7');
++      expect(http.urls, [listApi, _manifest]);
++    });
++  });
+   });
+ }
+diff --git a/app/test/web/web_view_page_test.dart b/app/test/web/web_view_page_test.dart
+index cbaf6ab8..f7a329a5 100644
+--- a/app/test/web/web_view_page_test.dart
++++ b/app/test/web/web_view_page_test.dart
+@@ -123,7 +123,8 @@ void main() {
+ 
+     test('DSH Web as shipped: a seat in its own header on phones, the bar above', () {
+       // Below its own drawer breakpoint the official layout keeps a leading
+-      // seat in the header row: the handle takes it, with no bar of its own.
++      // seat in the header row: the handle takes the far left of it, with no
++      // bar of its own.
+       expect(_resolve(_phonePortrait, adapt: false).chrome, WebChrome.seat);
+       expect(_resolve(_tablet600, adapt: false).chrome, WebChrome.seat);
+       // Wider windows have no seat (an icon rail, then the full layout).
+@@ -134,16 +135,20 @@ void main() {
+       expect(_resolve(_phoneLandscape, dshWeb: false, adapt: false).chrome, WebChrome.bar);
+     });
+ 
+-    test("DSH Web as shipped on a phone: the handle takes the page's own seat", () {
++    test("DSH Web as shipped on a phone: the handle takes the far left, the page's own opener moves past it", () {
+       final i = _resolve(_phonePortrait, adapt: false);
+       // The page starts under the status bar: its drawer layout keeps the
+       // leading room (11 down, 12 from the side) for the handle.
+       expect((i.chrome, i.rootTop, i.left), (WebChrome.seat, 52, 0));
+-      expect(i.layerTop, 52 + WebChromeMetrics.seatTop + WebChromeMetrics.button + 6);
+-      // The reserve is widened from the official 48 to the handle's 52.
+-      expect(i.script, contains('--dsh-frame-leading-clearance:52.0px'));
+-      // The fullscreen right panel's tab strip starts past the handle too.
+-      expect(i.script, contains('padding-left:52.0px!important'));
++      expect(i.layerTop, 52 + WebChromeMetrics.seatTop + WebChromeMetrics.seatButton + 6);
++      // The official seat holds DSH Web's own sidebar opener: it moves past
++      // the marker instead of under it (12 → 48), one row.
++      expect(i.script, contains('[data-sidebar-drawer]>[data-shell-leading]{left:48.0px!important}'));
++      // The reserve covers marker, gap, the official opener and the gap after
++      // it: 84 (the official layout's own 48 is 12 + 28 + 8).
++      expect(i.script, contains('--dsh-frame-leading-clearance:84.0px'));
++      // The fullscreen right panel's tab strip starts past them too.
++      expect(i.script, contains('padding-left:84.0px!important'));
+       // The official layout stays: no app layout attribute.
+       expect(i.script, contains("removeAttribute('data-dsh-app-layout')"));
+       expect(i.script, isNot(contains("setAttribute('data-dsh-app-layout'")));
+@@ -241,16 +246,30 @@ void main() {
+       expect(_platform.controller.insetsScript, contains('left:52.0px'));
+     });
+ 
+-    testWidgets('DSH Web as shipped on a phone: the handle sits in the page\'s own seat', (tester) async {
++    testWidgets('DSH Web as shipped on a phone: the handle sits left of the page\'s own opener', (tester) async {
+       await _pump(tester, _phonePortrait, phoneLayout: false);
+       // Its own drawer layout keeps the leading room; no bar above the page.
+       expect(find.byKey(const ValueKey('web-controls-seat')), findsOneWidget);
+       expect(find.byKey(const ValueKey('web-controls-bar')), findsNothing);
++      // The marker is the size of the page's own controls in that row (28)
++      // and keeps its measured seat.
+       final back = tester.getRect(_button('返回'));
+       expect(back.left, WebChromeMetrics.seatLeft);
+       expect(back.top, 52 + WebChromeMetrics.seatTop);
+-      expect(back.size, const Size.square(WebChromeMetrics.button));
+-      expect(_platform.controller.insetsScript, contains('--dsh-frame-leading-clearance:52.0px'));
++      expect(back.size, const Size.square(WebChromeMetrics.seatButton));
++      // The page's own opener, in its own seat, moves past the marker: the
++      // marker never covers it. Both sit in the one header row DSH Web lays
++      // out, and the title starts past both.
++      expect(
++        _platform.controller.insetsScript,
++        contains('[data-sidebar-drawer]>[data-shell-leading]{left:48.0px!important}'),
++      );
++      expect(_platform.controller.insetsScript, contains('--dsh-frame-leading-clearance:84.0px'));
++      expect(
++        back.right,
++        lessThan(WebChromeMetrics.seatLeft + WebChromeMetrics.seatShift),
++        reason: 'the marker leaves the official opener its room',
++      );
+     });
+ 
+     testWidgets('tablet: back sits in the band above the sidebar, on the rail column', (tester) async {
+diff --git a/docs/dsh-su-roadmap.en.md b/docs/dsh-su-roadmap.en.md
+index 64f610cf..a152d53b 100644
+--- a/docs/dsh-su-roadmap.en.md
++++ b/docs/dsh-su-roadmap.en.md
+@@ -10,7 +10,7 @@ dsh-Su targets Root Android users: deliver a usable Root AI workbench first, the
+ 
+ | Version | Status |
+ | --- | --- |
+-| [`v1.2.0-dev.1`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.1) | Current public development trial: initial **arm64-v8a** release; core-use paths validated on the same build |
++| [`v1.2.0-dev.1`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.1) | Current public development trial: initial **arm64-v8a** release targeting the core paths in the delivery condition; no completion record yet for the same-build business acceptance (see Progress) |
+ 
+ Actual download scope and known issues ship with each Release.
+ 
+@@ -27,16 +27,16 @@ Ship on these core paths alone; complex background execution, schedule reliabili
+ 
+ | Milestone | Goal | Status |
+ | --- | --- | --- |
+-| M1 Usable core product | Publish 1.2.0-dev.1 as a public development trial, converge feedback through 1.2.0-rc.N, release 1.2.0 | Top priority; dev.1 is published as a development trial, with rc and final release pending feedback |
++| M1 Usable core product | Publish 1.2.0-dev.1 as a public development trial, converge feedback through 1.2.0-rc.N, release 1.2.0 | dev.1 is published as a development trial, with rc and final release pending feedback; maintenance and the Root-environment and background-execution lines advance in parallel |
+ | 1.2.x maintenance | Fix real feedback, startup and upgrade issues, and compatibility; no new release-gating scope | Starts with public feedback |
+ | M2 Complete phone execution | Target 1.3.0: direct system operations, reliable main-screen actions, non-intrusive background execution with clear status, errors, abort and user handoff | Advanced in parallel on feature branches |
+-| M3 Automation workspace | Target 1.4.0: status, results, cancellation and controlled failure handling for existing schedules and long jobs; reuse plugins for tools, skills and workflows; never auto-repeat interrupted tasks | Independent parts start early without blocking M1 |
++| M3 Automation workspace | Target 1.4.0: status, results, cancellation and controlled failure handling for existing schedules and long jobs; reuse plugins for tools, skills and workflows; never auto-repeat interrupted tasks | Advanced only as needed to support the mainlines; does not block releases |
+ 
+ The app, engine and plugins are numbered independently.
+ 
+ ## Parallel roadmap
+ 
+-Features develop in parallel and converge per milestone; independent M2 and M3 work can start early, with upstream syncing and compatibility across branches.
++Features develop in parallel and converge per milestone; independent M2 work can start early and M3 advances only as needed to support the mainlines, with upstream syncing and compatibility across branches.
+ 
+ ```mermaid
+ flowchart TB
+@@ -56,8 +56,8 @@ flowchart TB
+   S -.parallel early.-> E["Reliable main-screen actions · non-intrusive background"]
+   D -.converge.-> M2
+   E -.converge.-> M2
+-  S -.parallel early.-> T["Job scheduling and status"]
+-  S -.parallel early.-> P["Plugins · skills · workflows"]
++  S -.on demand.-> T["Job scheduling and status"]
++  S -.on demand.-> P["Plugins · skills · workflows"]
+   T -.converge.-> M3
+   P -.converge.-> M3
+   MX -.upstream sync and compatibility.-> M2
+@@ -70,7 +70,8 @@ flowchart TB
+ | --- | --- |
+ | App, UI, chat and clients | Reuse Flutter and upstream DSH |
+ | Root lifecycle | Reuse the existing libsu + runc native layer |
+-| System, main-screen and background execution | Reuse existing Root/native phone channels and extend the established execution paths |
++| Root runtime environment | Planned: continue the Ubuntu rootfs environment with upgrade data retention; advance archive metadata fidelity and the recovery chain (atomic writes with locking, faithful extraction, observable failures); package installation issues follow a diagnose-and-recover contract, with capabilities as measured; environment-fact prompts advance along the existing native and plugin paths |
++| System, main-screen and background execution | Reuse existing Root/native phone channels and extend the established execution paths; task status, step summaries, stop and explicit user handoff are planned to keep the existing capsule, notification and in-app presentation, with no new HUD or execution loop |
+ | Tools, skills and panels | Prefer the existing DSH plugin system; Android permissions and privileged interfaces stay in the native layer |
+ | Jobs and status | Reuse existing scheduling, events, storage and plugin capability; thin extensions only for proven gaps |
+ | Compatibility and upstream syncing | Sync upstream through the existing Git flow, keep Root customization in a few modules, and reuse the plugin compatibility mechanism |
+@@ -80,7 +81,7 @@ flowchart TB
+ | Item | Status |
+ | --- | --- |
+ | 1.2.0-dev.1 ARM64 ordinary APK | Published |
+-| Same-build model chat, tools, phone actions, stop and reopen acceptance | Passed |
++| Same-build model chat, tools, phone actions, stop and reopen acceptance | Planned, no completion record yet; publication and integrity checks do not substitute for this acceptance |
+ | 1.2.0-rc.N feedback convergence | Awaiting public feedback |
+ | 1.2.x feedback fixes | Starts with public feedback |
+ | 1.3.0 phone-execution expansion | Planned target, some groundwork exists |
+diff --git a/docs/dsh-su-roadmap.md b/docs/dsh-su-roadmap.md
+index c7e46080..ad19d7ea 100644
+--- a/docs/dsh-su-roadmap.md
++++ b/docs/dsh-su-roadmap.md
+@@ -10,7 +10,7 @@ dsh-Su 面向 Root Android 用户：先交付能实际使用的 Root AI 工作
+ 
+ | 版本 | 状态 |
+ | --- | --- |
+-| [`v1.2.0-dev.1`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.1) | 当前公开开发试用版：首发 **arm64-v8a**，核心可用路径已通过同包验收 |
++| [`v1.2.0-dev.1`](https://github.com/Rakanrkk/dsh-Su/releases/tag/v1.2.0-dev.1) | 当前公开开发试用版：首发 **arm64-v8a**，面向交付条件所列核心路径；同包完整业务验收尚无完成记录（见「进度」） |
+ 
+ 实际下载范围与已知问题随 Release 说明给出。
+ 
+@@ -27,16 +27,16 @@ dsh-Su 面向 Root Android 用户：先交付能实际使用的 Root AI 工作
+ 
+ | 里程碑 | 目标 | 状态 |
+ | --- | --- | --- |
+-| M1 可用核心产品 | 1.2.0-dev.1 公开开发试用 → 1.2.0-rc.N 收敛实际反馈 → 正式发布 1.2.0 | 本轮最高优先级；dev.1 已发布开发试用，rc 与正式发布待反馈收敛 |
++| M1 可用核心产品 | 1.2.0-dev.1 公开开发试用 → 1.2.0-rc.N 收敛实际反馈 → 正式发布 1.2.0 | dev.1 已发布开发试用，rc 与正式发布待反馈收敛；维护与 Root 环境、后台执行主线并行推进 |
+ | 1.2.x 维护线 | 修复真实反馈、启动和升级问题及兼容，不增加发布前置范围 | 随公开反馈启动 |
+ | M2 完整手机执行 | 目标 1.3.0：系统直接操作、主屏可靠动作、后台不打扰执行，状态、错误和中止明确，用户可随时接手 | 按功能分支并行推进 |
+-| M3 自动化工作台 | 目标 1.4.0：现有调度与长任务的状态、结果、取消和可控失败处理；复用插件增加工具、技能和工作流，不自动重复执行被中断的任务 | 独立功能提前开发，不阻塞 M1 |
++| M3 自动化工作台 | 目标 1.4.0：现有调度与长任务的状态、结果、取消和可控失败处理；复用插件增加工具、技能和工作流，不自动重复执行被中断的任务 | 按实际需要支撑主线，不阻塞发布 |
+ 
+ 应用、引擎、插件各自独立编号。
+ 
+ ## 并行路线
+ 
+-各功能并行开发、阶段汇合；M2 和 M3 的独立功能可以提前推进，上游同步与兼容贯穿各分支。
++各功能并行开发、阶段汇合；M2 的独立功能可提前推进，M3 按实际需要支撑主线，上游同步与兼容贯穿各分支。
+ 
+ ```mermaid
+ flowchart TB
+@@ -56,8 +56,8 @@ flowchart TB
+   S -.提前并行.-> E["主屏可靠动作 · 后台不打扰执行"]
+   D -.汇入.-> M2
+   E -.汇入.-> M2
+-  S -.提前并行.-> T["任务调度与状态"]
+-  S -.提前并行.-> P["插件 · 技能 · 工作流"]
++  S -.按需支撑.-> T["任务调度与状态"]
++  S -.按需支撑.-> P["插件 · 技能 · 工作流"]
+   T -.汇入.-> M3
+   P -.汇入.-> M3
+   MX -.上游同步与兼容.-> M2
+@@ -70,7 +70,8 @@ flowchart TB
+ | --- | --- |
+ | App、界面、聊天与客户端 | 复用 Flutter 与上游 DSH 实现 |
+ | Root 生命周期 | 复用现有 libsu 加 runc 的集中原生层 |
+-| 系统、主屏与后台执行 | 复用既有 Root 和原生手机通道，在现有执行路径上扩展 |
++| Root 运行环境 | 按计划推进：延续 Ubuntu rootfs 持续环境与升级数据保留；归档元数据保真与恢复链（原子写入与锁、提取保真、失败可观测）；包安装问题按诊断与恢复契约处理，能力以实测为准；环境事实提示沿既有原生与插件路径推进 |
++| 系统、主屏与后台执行 | 复用既有 Root 和原生手机通道，在现有执行路径上扩展；任务状态、操作短述、停止与用户显式接手按计划沿用既有胶囊、通知与 App 内呈现，不另建 HUD 或执行循环 |
+ | 工具、技能与面板 | 优先现有 DSH 插件体系；Android 权限与特权接口留在原生层 |
+ | 任务与状态 | 复用现有调度、事件、存储和插件能力，确有缺口才做薄扩展 |
+ | 版本兼容与上游同步 | 通过现有 Git 同步上游，将 Root 定制集中在少数模块，并复用插件兼容机制 |
+@@ -80,7 +81,7 @@ flowchart TB
+ | 事项 | 状态 |
+ | --- | --- |
+ | 1.2.0-dev.1 ARM64 普通包 | 已发布 |
+-| 同包模型对话、工具、手机操作与停止重开验收 | 已通过 |
++| 同包模型对话、工具、手机操作与停止重开验收 | 计划内，尚无完成记录；发布与完整性校验不替代本项验收 |
+ | 1.2.0-rc.N 反馈收敛 | 待公开反馈 |
+ | 1.2.x 反馈修复 | 随公开反馈启动 |
+ | 1.3.0 手机执行扩展 | 目标规划，部分基础已有 |
+diff --git a/docs/guide/en/04-phone-control.md b/docs/guide/en/04-phone-control.md
+index e0e11222..47d93704 100644
+--- a/docs/guide/en/04-phone-control.md
++++ b/docs/guide/en/04-phone-control.md
+@@ -57,7 +57,7 @@ Whatever the settings, the bar closes when the reply ends.
+ 
+ - **Stop** on the floating bar, or hold the ball for a second.
+ - **Stop** on the "Operating your phone" card on the phone control page.
+-- **Stop actions** on the engine notification. **Stop** on the same notification stops the whole engine.
++- **Stop phone control** on the engine notification. **Stop engine** on the same notification stops the whole engine.
+ 
+ Stopping phone control also stops every reply in progress on this phone's engine.
+ 
+diff --git a/docs/guide/zh/04-phone-control.md b/docs/guide/zh/04-phone-control.md
+index 396fd830..e1130768 100644
+--- a/docs/guide/zh/04-phone-control.md
++++ b/docs/guide/zh/04-phone-control.md
+@@ -57,7 +57,7 @@
+ 
+ - 悬浮条上的**停止**，或按住小球 1 秒。
+ - 手机操控页「正在操作手机」卡上的**停止**。
+-- 通知栏里引擎通知上的**停止操作**。同一条通知上的**停止**会停掉整个引擎。
++- 通知栏里引擎通知上的**停止手机操控**。同一条通知上的**停止引擎**会停掉整个引擎。
+ 
+ 停止手机操控时，本机引擎上所有进行中的回复都会一起停止。
+ 
+diff --git a/notes/INDEX.md b/notes/INDEX.md
+index c8faec48..1af9ebd1 100644
+--- a/notes/INDEX.md
++++ b/notes/INDEX.md
+@@ -1,9 +1,32 @@
+ # 开发入口
+ 
++<!-- dsh-su-current-index:start -->
++- [Git/Push目标防护记录](incidents/2026-11-06-git-push-target-guard.md)：gh未带--repo误指上游的事故事实、pre-push URL白名单与pushDefault/pushurl防护、限制与备份位置（2026-11-06）。
++## 当前接续（2026-11-06，恢复会话）
++
++- [持续开发实施计划](ROOT_RUNTIME_PLAN.md)：当前 goal active armed（接续已获用户授权；恢复前旧会话 goal 暂停属历史）；已批准双主线（Root 运行环境、后台手机执行）并行推进，M3 按实际需要支撑，维护走 1.2.x。
++- 公开开发试用 1.2.0-dev.1（ARM64）已发布 GitHub prerelease：tag v1.2.0-dev.1（源码 ad5e279c）、APK 构建源 94600d1b、versionCode 11060753（发布更新记录口径，未二进制复核）；旧普通双ABI 1.1.0+11060554 及更早交付记录保留原号与历史区，规则见 ../docs/release.md。
++- [公开产品计划与进度](../docs/dsh-su-roadmap.md)：只记录功能、版本和用户需要知道的限制；本批已按 D1 裁决同步中英里程碑状态（M3 按需支撑、双主线并行）。
++- [普通release同包升级验证](probes/normal-root-upgrade-20261106.json)：两测试设备 install -r 到 11060554，dataDir 保留、pkgFlags 无 DEBUGGABLE、LauncherMist 前台加载，截图与未覆盖项见记录（历史探针记录）。
++- 恢复门禁已通过：团队 dsh-su-flash-resume-20261106 四持久成员各以显式 Flash child 完成验证并同成员续响应，marker 为 FLASH_RUNTIME_CHILD_OK / FLASH_PHONE_CHILD_OK / FLASH_MEMBER_CHILD_OK / SOL_TO_FLASH_OK 及对应 SOL_*_CONTINUED（child ccee8e2e / eac6b5fb / e4a8c3f2 / f90d61b3）；旧团队 dsh-su-resume-20261106 留存不动。
++- 旧会话 11 项业务任务已映射迁移到新团队任务列表；当前接续团队 t9（A1 修复契约）保持 failed 不洗白，独立处置与可推进契约见 t24（旧团队编号的 t9 另为 B2，两者不是同一任务）；A1c 事故窗口 dirty 影响未知与 workspace audit disposed 仍为未消除项。
++- D1 路线裁决（t17）已完成：X1 七冲突裁定（运行期双门、真实组装断言、apt 待取证、cwd 不硬编码等）与首批切片实施契约；首批实施中（t26 Root LKG 原子 IO 与 writer 锁、t27 归档 UID/GID 保真、t30 后台目标身份与缓存原子安全），各自带独立 review，均未通过、不算验收。
++- 双主线计划态：Root 线按 D1 裁决推进 LKG 原子 IO/writer 锁、归档 UID/GID 保真、Root 准备与安全模式失败可观测（apt 待取证不宣称可用，suenv overlay 为设计未实现）；后台线复用现有胶囊/通知/App 呈现与停止链，不新建 HUD 或执行循环，自动结束不暗切主屏。
++- 恢复会话详情与旧新映射总表见 [FLASH_SESSION_RECOVERY-20261106.md](FLASH_SESSION_RECOVERY-20261106.md)。
++- 用户要求持续推进直到明确喊停；单次候选交付后继续接续，复用已通过且输入未变的结果。Git/GitHub 已获用户明确授权（commit/push/PR 及合理使用不受限制；唯一 Git writer 为归档提交切片 t51，其余任务旧合同的禁写约定由 captain 具体新任务解除、不泛化，实际发布/部署另按具体确认与契约）。
++<!-- dsh-su-current-index:end -->
++
++<details>
++<summary>历史记录（截至 2026-11-05，原文保留）</summary>
++
++# 开发入口
++
+ - [Git 阶段管理状态](git-management-status.md)：分支收敛、远端推送、凭证解决方式与当前提交边界。
++- [1.0.9-internal.4 Release 记录](release-preparation-1.0.9-internal.4.md)：发布目标、资产、验收范围与校验结果。
++- [1.0.9-internal.4 Release 正文](release-body-1.0.9-internal.4.md)：内部候选的用户可见更新说明。
+ - [Worktree 状态](worktree-status.md)：当前工作区分支、HEAD、dirty、远端一致性与分支保留策略。
+ - [并行任务状态快照](agent-status.md)：当前协作会话状态、owner 边界与 04:10 历史事件快照。
+-- [Root 开发计划](ROOT_RUNTIME_PLAN.md)：目标、并行边界、依赖、验收和测试硬规则。
++- [Root 开发计划](ROOT_RUNTIME_PLAN.md)：目标、并行边界、依赖、验收和测试硬规则；产品路线唯一入口是根公开 [docs/dsh-su-roadmap.md](../docs/dsh-su-roadmap.md)。
+ - [黑屏事故根因](probes/incident-root-cause.md)：挂载泄漏与清理根因、已确认/高度可能区分和安全要求。
+ - [Root 后端接口契约](root-backend-interface.md)：dsh-Su 与 core 的接口依赖，已实现与待提供划分。
+ - [黑屏事故本地汇总](probes/incident-local-report.md)：设备侧执行与清理事实汇总。
+@@ -12,6 +35,8 @@
+ - [原版 arm64 runtime 底座](runtime-base.md)：官方 v1.0.9 来源、两层 hash、产物路径与构建输入漂移。
+ - Root 版本目标：保留原版功能和交互，仅调整本地环境启动与管理；以真实 root 运行 Ubuntu、DSH 和子进程，优先验证 chroot。
+ - 原版 `DshProcess.kt` 的进程识别和信号发送依赖 App UID；切换为 root 时必须同步处理进程归属、停止清理和文件属主。
+-- 当前尚未修改运行时，尚未进行 root 真机验证。
++- Root运行时已实现；internal.6有用户提供的历史真机实测，本轮新增改动开发中，当前状态见upstream-integration-runtime.md和ROOT_RUNTIME_PLAN.md。
++- Root运行计划已同步上游 df4c9b2；App/内置 plugin 到 b109e16，真实 overlay 三核过，正确新包 1.1.0+11051721 在 root-m3-20261105，runtime 两 ABI 版本 x86_64=57f1cac7ec07、arm64=c7ee6898704f，上一错误包已隔离 rejected 目录，新包未装机/未发 Release；candidate69/70 分别用于 Dart 与 Native。
+ - [原生模拟器状态](native-emulator-status.md)：5580/5582 未运行，5584 KernelSU 3.4.2 root 可用，5586 在线装 SukiSU 管理器但 su 形态差异待核。
+ - [探针验收修正](emulator-lab.md)：原两次 cleanup=clean 结论不实；探针与 common 读取失败/缺失 cgroup.kill/清理失败现已硬失败，负向用例见 tooling/lab/test-probe-capabilities.sh。
++</details>
+diff --git a/packages/dsh_client/pubspec.lock b/packages/dsh_client/pubspec.lock
+index a04d6fbd..5e2af10b 100644
+--- a/packages/dsh_client/pubspec.lock
++++ b/packages/dsh_client/pubspec.lock
+@@ -5,24 +5,24 @@ packages:
+     dependency: transitive
+     description:
+       name: _fe_analyzer_shared
+-      sha256: "9bfb8122e2505aca17219018593c384a87166cfe860d11c7ae927e7f978eb05f"
+-      url: "https://pub.flutter-io.cn"
++      sha256: "1c5591cc6f252d5f440d96ab87c03e43504be552a3fa49d7cb7563f04c51fb0a"
++      url: "https://pub.dev"
+     source: hosted
+-    version: "110.0.0"
++    version: "111.0.0"
+   analyzer:
+     dependency: transitive
+     description:
+       name: analyzer
+-      sha256: "74c36179c4de542efea24c9dff78324375e4b118a2c1e14e8a7659f457947f8d"
+-      url: "https://pub.flutter-io.cn"
++      sha256: "6c39bd5486a310e56217bed7cb1691377959f31be4227e41750107db7e6dd55c"
++      url: "https://pub.dev"
+     source: hosted
+-    version: "14.6.0"
++    version: "14.7.0"
+   args:
+     dependency: transitive
+     description:
+       name: args
+       sha256: d0481093c50b1da8910eb0bb301626d4d8eb7284aa739614d2b394ee09e3ea04
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.7.0"
+   async:
+@@ -30,7 +30,7 @@ packages:
+     description:
+       name: async
+       sha256: e2eb0491ba5ddb6177742d2da23904574082139b07c1e33b8503b9f46f3e1a37
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.13.1"
+   boolean_selector:
+@@ -38,7 +38,7 @@ packages:
+     description:
+       name: boolean_selector
+       sha256: "8aab1771e1243a5063b8b0ff68042d67334e3feab9e95b9490f9a6ebf73b42ea"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.1.2"
+   cli_config:
+@@ -46,7 +46,7 @@ packages:
+     description:
+       name: cli_config
+       sha256: ac20a183a07002b700f0c25e61b7ee46b23c309d76ab7b7640a028f18e4d99ec
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "0.2.0"
+   cli_util:
+@@ -54,7 +54,7 @@ packages:
+     description:
+       name: cli_util
+       sha256: "89b8801ba49f8b593fbf2d3e59efd0f566c46cd4ba6837ae2610c72b52a0f899"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "0.6.0"
+   clock:
+@@ -62,7 +62,7 @@ packages:
+     description:
+       name: clock
+       sha256: e51d50bca3217c9a9fa2b41a30e4a38971133f5f9ec7a3d57bae095007f1d28e
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.1.3"
+   collection:
+@@ -70,7 +70,7 @@ packages:
+     description:
+       name: collection
+       sha256: "2f5709ae4d3d59dd8f7cd309b4e023046b57d8a6c82130785d2b0e5868084e76"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.19.1"
+   convert:
+@@ -78,7 +78,7 @@ packages:
+     description:
+       name: convert
+       sha256: b30acd5944035672bc15c6b7a8b47d773e41e2f17de064350988c5d02adb1c68
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "3.1.2"
+   coverage:
+@@ -86,23 +86,23 @@ packages:
+     description:
+       name: coverage
+       sha256: ff89e37c19355194e279d26dafe8e4bece46c9ea63a30be4dc68214f5bc290d3
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.16.0"
+   crypto:
+     dependency: transitive
+     description:
+       name: crypto
+-      sha256: c8ea0233063ba03258fbcf2ca4d6dadfefe14f02fab57702265467a19f27fadf
+-      url: "https://pub.flutter-io.cn"
++      sha256: e3626ae6270383c9e3a549f34c9e4cd26c09ae6a9adaab2bf4737a00340efdc4
++      url: "https://pub.dev"
+     source: hosted
+-    version: "3.0.7"
++    version: "3.0.8"
+   fake_async:
+     dependency: "direct dev"
+     description:
+       name: fake_async
+       sha256: "5368f224a74523e8d2e7399ea1638b37aecfca824a3cc4dfdf77bf1fa905ac44"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.3.3"
+   ffi:
+@@ -110,7 +110,7 @@ packages:
+     description:
+       name: ffi
+       sha256: "6d7fd89431262d8f3125e81b50d3847a091d846eafcd4fdb88dd06f36d705a45"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.2.0"
+   file:
+@@ -118,7 +118,7 @@ packages:
+     description:
+       name: file
+       sha256: a3b4f84adafef897088c160faf7dfffb7696046cb13ae90b508c2cbc95d3b8d4
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "7.0.1"
+   frontend_server_client:
+@@ -126,7 +126,7 @@ packages:
+     description:
+       name: frontend_server_client
+       sha256: "2b56423afc7651a81da53ed3a4f9f51e92572293f54d0d54e19b759f13714849"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "4.2.0"
+   glob:
+@@ -134,7 +134,7 @@ packages:
+     description:
+       name: glob
+       sha256: "218aeb56050c714f62a3182775320dfa04602b55074873e24e31bbd39bda96fb"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.2.0"
+   http_multi_server:
+@@ -142,7 +142,7 @@ packages:
+     description:
+       name: http_multi_server
+       sha256: "361668bdd71f0ae2dc6d17b75a593520f3c414af6534f9eed1aa72049dd71d18"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "3.2.3"
+   http_parser:
+@@ -150,7 +150,7 @@ packages:
+     description:
+       name: http_parser
+       sha256: "178d74305e7866013777bab2c3d8726205dc5a4dd935297175b19a23a2e66571"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "4.1.2"
+   io:
+@@ -158,7 +158,7 @@ packages:
+     description:
+       name: io
+       sha256: "2635216ca6a737e60de577ffa1a48a0bec76ca8a62917cfc1bb88c14c570646f"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.1.0"
+   lints:
+@@ -166,7 +166,7 @@ packages:
+     description:
+       name: lints
+       sha256: "12f842a479589fea194fe5c5a3095abc7be0c1f2ddfa9a0e76aed1dbd26a87df"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "6.1.0"
+   logging:
+@@ -174,7 +174,7 @@ packages:
+     description:
+       name: logging
+       sha256: c8245ada5f1717ed44271ed1c26b8ce85ca3228fd2ffdb75468ab01979309d61
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.3.0"
+   matcher:
+@@ -182,7 +182,7 @@ packages:
+     description:
+       name: matcher
+       sha256: "31bd099b47c10cd1aeb55146a2d46ce0277630ecef3f7dae54ad7873f36696cd"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "0.12.20"
+   meta:
+@@ -190,7 +190,7 @@ packages:
+     description:
+       name: meta
+       sha256: "307249ce4ff29d58a18e97f6345f539382eb9c9c29ecda628900f31de0443dd9"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.19.0"
+   mime:
+@@ -198,7 +198,7 @@ packages:
+     description:
+       name: mime
+       sha256: bd47de35f07e27267e69c8c8b22edf9473bfee170a60d60fcc93730c5144b7f6
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.1.0"
+   node_preamble:
+@@ -206,7 +206,7 @@ packages:
+     description:
+       name: node_preamble
+       sha256: "6e7eac89047ab8a8d26cf16127b5ed26de65209847630400f9aefd7cd5c730db"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.0.2"
+   package_config:
+@@ -214,7 +214,7 @@ packages:
+     description:
+       name: package_config
+       sha256: ffcf4cf3d6c0b74ac43708d9f56625506e8a68aa935abe9d267a7330f320eb5d
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "3.0.0"
+   path:
+@@ -222,7 +222,7 @@ packages:
+     description:
+       name: path
+       sha256: "75cca69d1490965be98c73ceaea117e8a04dd21217b37b292c9ddbec0d955bc5"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.9.1"
+   pool:
+@@ -230,7 +230,7 @@ packages:
+     description:
+       name: pool
+       sha256: "4177f68c237ea2128d1bee66ac17b2ce05ba3dbaafcbdd54c5d40a39d0b6b11c"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.5.3"
+   pub_semver:
+@@ -238,7 +238,7 @@ packages:
+     description:
+       name: pub_semver
+       sha256: "261236774e8b1d69cfc6b9eabbc96c40f25e7a2d6b171f3385d4f65d5734fb24"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.2.1"
+   shelf:
+@@ -246,7 +246,7 @@ packages:
+     description:
+       name: shelf
+       sha256: e75e9cf311d7fd712048038cc17c25199c38536c20330d53e7db058b543d5a48
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.4.3"
+   shelf_packages_handler:
+@@ -254,7 +254,7 @@ packages:
+     description:
+       name: shelf_packages_handler
+       sha256: "89f967eca29607c933ba9571d838be31d67f53f6e4ee15147d5dc2934fee1b1e"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "3.0.2"
+   shelf_static:
+@@ -262,7 +262,7 @@ packages:
+     description:
+       name: shelf_static
+       sha256: "480504af9e5323899c5be26a4f6c2fc4437d50954d39842f0290f4ae733d57b4"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.2.0"
+   shelf_web_socket:
+@@ -270,7 +270,7 @@ packages:
+     description:
+       name: shelf_web_socket
+       sha256: "3632775c8e90d6c9712f883e633716432a27758216dfb61bd86a8321c0580925"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "3.0.0"
+   source_map_stack_trace:
+@@ -278,7 +278,7 @@ packages:
+     description:
+       name: source_map_stack_trace
+       sha256: c0713a43e323c3302c2abe2a1cc89aa057a387101ebd280371d6a6c9fa68516b
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.1.2"
+   source_maps:
+@@ -286,7 +286,7 @@ packages:
+     description:
+       name: source_maps
+       sha256: "14c2945847669b44089bb1222f66873d7ff7103c58911917f2a63c5a62327898"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "0.10.14"
+   source_span:
+@@ -294,7 +294,7 @@ packages:
+     description:
+       name: source_span
+       sha256: "56a02f1f4cd1a2d96303c0144c93bd6d909eea6bee6bf5a0e0b685edbd4c47ab"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.10.2"
+   stack_trace:
+@@ -302,7 +302,7 @@ packages:
+     description:
+       name: stack_trace
+       sha256: "277654b3034d17ac6f9f1cb5595db011b1d5d41e8806866db28e0abaa101c490"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.12.2"
+   stream_channel:
+@@ -310,7 +310,7 @@ packages:
+     description:
+       name: stream_channel
+       sha256: "969e04c80b8bcdf826f8f16579c7b14d780458bd97f56d107d3950fdbeef059d"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "2.1.4"
+   string_scanner:
+@@ -318,7 +318,7 @@ packages:
+     description:
+       name: string_scanner
+       sha256: "921cd31725b72fe181906c6a94d987c78e3b98c2e205b397ea399d4054872b43"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.4.1"
+   term_glyph:
+@@ -326,7 +326,7 @@ packages:
+     description:
+       name: term_glyph
+       sha256: "7f554798625ea768a7518313e58f83891c7f5024f88e46e7182a4558850a4b8e"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.2.2"
+   test:
+@@ -334,7 +334,7 @@ packages:
+     description:
+       name: test
+       sha256: "44b2fccf4407bcdb5e105c064c5d6b5e2a640c87761f8b03cdce8cf532d98cfa"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.33.0"
+   test_api:
+@@ -342,7 +342,7 @@ packages:
+     description:
+       name: test_api
+       sha256: "47481c58bb92d0b1d218f0510ff5647e768f8e1256d07077a151fb520923b51d"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "0.7.15"
+   test_core:
+@@ -350,7 +350,7 @@ packages:
+     description:
+       name: test_core
+       sha256: "9dec4c178bd61493e1cd2060ffe701fcb61c43da2493e99590fb1b0cc82eb4af"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "0.6.21"
+   typed_data:
+@@ -358,7 +358,7 @@ packages:
+     description:
+       name: typed_data
+       sha256: f9049c039ebfeb4cf7a7104a675823cd72dba8297f264b6637062516699fa006
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.4.0"
+   vm_service:
+@@ -366,7 +366,7 @@ packages:
+     description:
+       name: vm_service
+       sha256: "89b11d62e1040ee681af3b4f1c97a803ecbf010c6e8b9c5896ee5b08c3bf7b78"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "15.4.0"
+   watcher:
+@@ -374,23 +374,23 @@ packages:
+     description:
+       name: watcher
+       sha256: "1398c9f081a753f9226febe8900fce8f7d0a67163334e1c94a2438339d79d635"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.2.1"
+   web:
+     dependency: transitive
+     description:
+       name: web
+-      sha256: "868d88a33d8a87b18ffc05f9f030ba328ffefba92d6c127917a2ba740f9cfe4a"
+-      url: "https://pub.flutter-io.cn"
++      sha256: e119e82ac4795c7925103b7cf3768191f33941b99e7ccffbd6c645201d9f606b
++      url: "https://pub.dev"
+     source: hosted
+-    version: "1.1.1"
++    version: "1.1.2"
+   web_socket:
+     dependency: transitive
+     description:
+       name: web_socket
+       sha256: "34d64019aa8e36bf9842ac014bb5d2f5586ca73df5e4d9bf5c936975cae6982c"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.0.1"
+   web_socket_channel:
+@@ -398,7 +398,7 @@ packages:
+     description:
+       name: web_socket_channel
+       sha256: d645757fb0f4773d602444000a8131ff5d48c9e47adfe9772652dd1a4f2d45c8
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "3.0.3"
+   webkit_inspection_protocol:
+@@ -406,7 +406,7 @@ packages:
+     description:
+       name: webkit_inspection_protocol
+       sha256: "87d3f2333bb240704cd3f1c6b5b7acd8a10e7f0bc28c28dcf14e782014f4a572"
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "1.2.1"
+   yaml:
+@@ -414,7 +414,7 @@ packages:
+     description:
+       name: yaml
+       sha256: f67cdd8e07d3c6329146aaef1ba043542b3134c12489f553ca9a7435d1068aea
+-      url: "https://pub.flutter-io.cn"
++      url: "https://pub.dev"
+     source: hosted
+     version: "3.1.4"
+ sdks:
+diff --git a/runtime/bridge/dsh-go-bridge/package.json b/runtime/bridge/dsh-go-bridge/package.json
+index 2eda0165..8970c68e 100644
+--- a/runtime/bridge/dsh-go-bridge/package.json
++++ b/runtime/bridge/dsh-go-bridge/package.json
+@@ -12,6 +12,7 @@
+   "files": [
+     "lib/index.js",
+     "lib/plugin-config.js",
++    "lib/session-deletion.js",
+     "lib/config-source.js",
+     "lib/client.js",
+     "lib/native/*.js",

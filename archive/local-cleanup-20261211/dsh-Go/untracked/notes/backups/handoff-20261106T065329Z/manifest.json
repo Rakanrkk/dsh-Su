@@ -1,0 +1,27 @@
+{
+  "created_utc": "2026-11-06T06:53:30Z",
+  "created_local": "2026-11-06T14:53:30+08:00",
+  "repository": "/home/rakan/projects/dsh-Go",
+  "main_head": "3e18664f1ce26ad27f890c5758ca7fe003c6074a",
+  "preserved_tracked_files": [
+    {
+      "path": "notes/INDEX.md",
+      "git_blob_sha1": "0832231ae60af02c9fac926bec74f48589c84f28"
+    },
+    {
+      "path": "packages/dsh_client/pubspec.lock",
+      "git_blob_sha1": "5e2af10b744d5a71d49602f6fd2772afc63cd997"
+    }
+  ],
+  "patch_sha256": "d491136c082b6e831f1a21178396038521ed1c1d2d1d67ee7c3827ae0360bcfc",
+  "compile_log_sha256": "71fc51e98f81733ed1898d094ac4472705bec7a687318cfd48e7250b539f88a6",
+  "ci": {
+    "query_status": "not_queried",
+    "run_id": "",
+    "run_url": "",
+    "event": "",
+    "status": "",
+    "conclusion": ""
+  },
+  "partial_directory_preserved": "handoff-20261106T065237Z"
+}

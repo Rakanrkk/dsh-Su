@@ -1,0 +1,1696 @@
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/rootprobe/RootProbeService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/rootprobe/RootProbeService.kt
+index 8e9f1d04..87419706 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/rootprobe/RootProbeService.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/rootprobe/RootProbeService.kt
+@@ -43,13 +43,43 @@ class RootProbeService : RootService() {
+                 stdout: ParcelFileDescriptor,
+                 stderr: ParcelFileDescriptor,
+             ): String {
+-                synchronized(this@RootProbeService) {
++                val (p, entry) = synchronized(this@RootProbeService) {
+                     check(instance == null || instance!!.exited.count == 0L) { "container ${instance?.id} already running" }
++                    val runcPath = resolveRunc()
++                    check(stateRoot == File(filesDir, "root-runtime-lab/runc-state").canonicalPath) {
++                        "invalid root state"
++                    }
++                    val previous = instance
++                    val launch = RootProbeStartResult.runIfRecovered(
++                        recovered = OwnedRuncStateRecovery.recover(runcPath, File(stateRoot)) { commandArgv ->
++                            val command = try {
++                                ProcessBuilder(commandArgv).redirectErrorStream(true).start()
++                            } catch (_: Exception) {
++                                return@recover OwnedRuncStateRecovery.CommandResult(-1, "")
++                            }
++                            val output = java.util.concurrent.atomic.AtomicReference<String?>()
++                            val reader = thread(name = "runc-recovery-output", isDaemon = true) {
++                                output.set(command.inputStream.bufferedReader().use { it.readText() })
++                            }
++                            if (!command.waitFor(10, TimeUnit.SECONDS)) {
++                                command.destroyForcibly()
++                                reader.join(1000)
++                                return@recover OwnedRuncStateRecovery.CommandResult(-1, "")
++                            }
++                            reader.join(1000)
++                            val captured = output.get() ?: return@recover OwnedRuncStateRecovery.CommandResult(-1, "")
++                            OwnedRuncStateRecovery.CommandResult(command.exitValue(), captured)
++                        },
++                    ) {
++                        previous?.deleted = true
++                        val builder = ProcessBuilder(argv).redirectErrorStream(false)
++                        val p = builder.start()
++                        val entry = Instance(containerId, stateRoot, p)
++                        instance = entry
++                        p to entry
++                    } ?: return RootProbeStartResult.RECOVERY_REJECTED
++                    launch
+                 }
+-                val builder = ProcessBuilder(argv).redirectErrorStream(false)
+-                val p = builder.start()
+-                val entry = Instance(containerId, stateRoot, p)
+-                synchronized(this@RootProbeService) { instance = entry }
+                 thread(name = "runc-stdin", isDaemon = true) {
+                     ParcelFileDescriptor.AutoCloseInputStream(stdin).use { input ->
+                         p.outputStream.use { output -> input.copyTo(output) }
+@@ -75,32 +105,65 @@ class RootProbeService : RootService() {
+             }
+ 
+             override fun stop(containerId: String, stateRoot: String): String {
+-                val current = synchronized(this@RootProbeService) { instance } ?: return "notRunning"
+-                check(current.id == containerId) { "container id mismatch" }
++                val current = synchronized(this@RootProbeService) {
++                    val captured = instance ?: return "notRunning"
++                    check(captured.id == containerId) { "container id mismatch" }
++                    captured
++                }
+                 val runcPath = resolveRunc()
+                 val kill = try {
+                     ProcessBuilder(listOf(runcPath, "--root", stateRoot, "kill", containerId, "KILL"))
+                         .redirectErrorStream(true).start()
+                 } catch (_: Exception) {
+-                    return "killFailed"
++                    return synchronized(this@RootProbeService) {
++                        if (current.deleted) exitResult(current) else "killFailed"
++                    }
++                }
++                if (!kill.waitFor(10, TimeUnit.SECONDS)) {
++                    kill.destroyForcibly()
++                    return synchronized(this@RootProbeService) {
++                        if (current.deleted) exitResult(current) else "killTimeout"
++                    }
++                }
++                if (kill.exitValue() != 0) {
++                    return synchronized(this@RootProbeService) {
++                        if (current.deleted) exitResult(current) else "killFailed"
++                    }
++                }
++                if (!current.exited.await(15, TimeUnit.SECONDS)) {
++                    return synchronized(this@RootProbeService) {
++                        if (current.deleted) exitResult(current) else "timeout"
++                    }
++                }
++                return synchronized(this@RootProbeService) {
++                    if (instance !== current && !current.deleted) return@synchronized "notRunning"
++                    val status = delete(current, runcPath)
++                    if (status != "ok") return@synchronized status
++                    exitResult(current)
+                 }
+-                if (!kill.waitFor(10, TimeUnit.SECONDS)) return "killTimeout"
+-                if (kill.exitValue() != 0) return "killFailed"
+-                if (!current.exited.await(15, TimeUnit.SECONDS)) return "timeout"
+-                val status = delete(current, runcPath)
+-                if (status != "ok") return status
+-                val code = current.exitCode ?: current.process.exitValue()
+-                current.exitCode = code
+-                return "ok:$code"
+             }
+ 
+-            override fun waitExit(containerId: String, stateRoot: String, timeoutMs: Long): String {
+-                val current = synchronized(this@RootProbeService) { instance } ?: return "notRunning"
+-                if (current.id != containerId || current.stateRoot != stateRoot) return "notRunning"
+-                if (!current.exited.await(timeoutMs, TimeUnit.MILLISECONDS)) return "timeout"
+-                val status = delete(current, resolveRunc())
+-                if (status != "ok") return status
+-                val code = current.exitCode ?: return "unknown"
++            override fun waitExit(containerId: String, stateRoot: String, timeoutMs: Long): String = RootProbeExitWait.run(
++                timeoutMs = timeoutMs,
++                capture = {
++                    synchronized(this@RootProbeService) {
++                        instance?.takeIf { it.id == containerId && it.stateRoot == stateRoot }
++                    }
++                },
++                await = { current, timeout -> current.exited.await(timeout, TimeUnit.MILLISECONDS) },
++                finish = { current ->
++                    synchronized(this@RootProbeService) {
++                        if (instance !== current && !current.deleted) return@synchronized "notRunning"
++                        val status = delete(current, resolveRunc())
++                        if (status != "ok") return@synchronized status
++                        exitResult(current)
++                    }
++                },
++            )
++
++            private fun exitResult(current: Instance): String {
++                val code = current.exitCode ?: current.process.exitValue()
++                current.exitCode = code
+                 return "ok:$code"
+             }
+ 
+@@ -140,4 +203,4 @@ class RootProbeService : RootService() {
+         val appDir = filesDir.parentFile ?: filesDir
+         return File(appDir, "files/runc/runc").canonicalPath
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshRuncClient.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshRuncClient.kt
+index ff4b161e..48b35dd9 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshRuncClient.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshRuncClient.kt
+@@ -12,6 +12,7 @@ import android.util.Log
+ import com.topjohnwu.superuser.Shell
+ import com.topjohnwu.superuser.ipc.RootService
+ import io.github.ccch1mneyyy.dsh_app.rootprobe.IRootProbe
++import io.github.ccch1mneyyy.dsh_app.rootprobe.RootProbeStartResult
+ import java.io.File
+ import kotlin.concurrent.thread
+ import org.json.JSONArray
+@@ -155,6 +156,7 @@ internal object DshRuncClient {
+         // Guards only the remote p.start submission+publication window against kill();
+         // never hold it across binder waits, prepare work or file IO.
+         private val startGate = RootStartGate()
++        @Volatile private var startResponse: String? = null
+         @Volatile private var started = false
+         @Volatile private var exited = false
+         @Volatile private var disconnected = false
+@@ -321,7 +323,12 @@ internal object DshRuncClient {
+             val appStdout = ParcelFileDescriptor.createPipe()
+             val appStderr = ParcelFileDescriptor.createPipe()
+             val submitted = startGate.submit(canSubmit = { !released }) {
+-                p.start(runcArgv, containerId, stateRoot.canonicalPath, appStdin[0], appStdout[1], appStderr[1])
++                val response = p.start(runcArgv, containerId, stateRoot.canonicalPath, appStdin[0], appStdout[1], appStderr[1])
++                startResponse = response
++                if (response == RootProbeStartResult.RECOVERY_REJECTED) {
++                    throw IllegalStateException("owned root containers could not be recovered")
++                }
++                check(response == containerId) { "runc start response invalid" }
+                 this.appStdin = appStdin[1]
+                 started = true
+             }
+@@ -429,8 +436,15 @@ internal object DshRuncClient {
+ 
+         /** runc kill + delete; the result is the Service's stop status. */
+         fun kill(): String {
+-            val active: IRootProbe?
+             val cancelResult = startGate.cancel()
++            val rejectedStatus = RootProbeStartResult.cleanupStatus(startResponse)
++            if (rejectedStatus != null) {
++                cancelPendingStart()
++                stopStdin()
++                release()
++                return rejectedStatus
++            }
++            val active: IRootProbe?
+             val current = probe
+             active = if (current != null && (started || cancelResult == RootStartGate.CancelResult.SUBMISSION_ATTEMPTED)) {
+                 current
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt
+index 3e2eac30..073f9552 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshService.kt
+@@ -86,11 +86,13 @@ class DshService : Service() {
+                 return START_NOT_STICKY
+             }
+             ACTION_STOP -> {
+-                if (controller.phase == RuntimeController.Phase.INSTALLING) return START_NOT_STICKY
+-                controller.stopProcess()
+-                running = false
+-                stopForegroundCompat()
+-                stopSelf()
++                val requestId = intent.getLongExtra(EXTRA_STOP_REQUEST, 0L)
++                val expectedGeneration = intent.getIntExtra(EXTRA_STOP_GENERATION, -1).takeIf { it >= 0 }
++                if (!controller.stopProcess(requestId, expectedGeneration)) return START_NOT_STICKY
++                if (stopSelfResult(startId)) {
++                    running = false
++                    stopForegroundCompat()
++                }
+                 return START_NOT_STICKY
+             }
+             else -> {
+@@ -191,6 +193,10 @@ class DshService : Service() {
+         const val EXTRA_INSTALL_OK = "ok"
+         /** The one-shot ticket the controller stamped on install/start intents. */
+         const val EXTRA_TICKET = "ticket"
++        /** Identifies the MethodChannel stop request whose cleanup result must be returned. */
++        const val EXTRA_STOP_REQUEST = "stopRequest"
++        /** Prevents an old stop command from acting on a newer runtime generation. */
++        const val EXTRA_STOP_GENERATION = "stopGeneration"
+         private const val CHANNEL_ID = "dsh-runtime"
+         private const val NOTIFICATION_ID = 3080
+         private const val ALERT_ID = 3081
+@@ -285,7 +291,11 @@ class DshService : Service() {
+         }
+ 
+         fun stopSelfIfRunning(context: Context) {
+-            if (running) context.startService(Intent(context, DshService::class.java).setAction(ACTION_STOP))
++            val controller = RuntimeController.get(context)
++            if (running) context.startService(
++                Intent(context, DshService::class.java).setAction(ACTION_STOP)
++                    .putExtra(EXTRA_STOP_GENERATION, controller.runtimeGeneration),
++            )
+         }
+ 
+         private fun ensureChannel(context: Context) {
+@@ -311,7 +321,8 @@ class DshService : Service() {
+                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+             )
+             val stop = PendingIntent.getService(
+-                context, 1, Intent(context, DshService::class.java).setAction(ACTION_STOP),
++                context, 1, Intent(context, DshService::class.java).setAction(ACTION_STOP)
++                    .putExtra(EXTRA_STOP_GENERATION, controller.runtimeGeneration),
+                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+             )
+             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGate.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGate.kt
+index 16275601..c25e5580 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGate.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGate.kt
+@@ -21,6 +21,12 @@ internal class RootStartupGate {
+     }
+ 
+     fun current(ticket: Ticket): Boolean = synchronized(guard) { current == ticket }
++    fun invalidate(ticket: Ticket): Boolean = synchronized(guard) {
++        if (current != ticket) return false
++        current = null
++        prepared = false
++        true
++    }
+     fun invalidate() = synchronized(guard) { current = null; prepared = false }
+ 
+     /** The production worker/main-thread seam; cancellation is rechecked after each handoff. */
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+index 4bd43a1f..4b70d0e9 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
+@@ -15,7 +15,18 @@ import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
+ import org.json.JSONArray
+ import org.json.JSONObject
+ import java.io.File
++import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicLong
++
++internal fun acceptsRunReady(
++    sourceIsCurrent: Boolean,
++    phase: RuntimeController.Phase,
++    runGeneration: Int,
++    stopGeneration: Int,
++    resetting: Boolean,
++): Boolean =
++    sourceIsCurrent && phase != RuntimeController.Phase.STOPPING && stopGeneration < runGeneration && !resetting
+ 
+ /**
+  * Process-wide owner of the local runtime: install state, the DSH process, logs, and the
+@@ -33,8 +44,23 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         fun emit(event: Map<String, Any?>)
+     }
+ 
++    internal class StopRequest(
++        val runGeneration: Int,
++        val startTicketOwner: Long?,
++        private val onDone: (Throwable?) -> Unit,
++    ) {
++        private val completed = java.util.concurrent.atomic.AtomicBoolean()
++        fun belongsTo(generation: Int): Boolean = runGeneration == generation
++        fun belongsToStart(ticket: Long): Boolean = startTicketOwner == ticket
++        fun finish(error: Throwable?) {
++            if (completed.compareAndSet(false, true)) onDone(error)
++        }
++    }
++
+     private val main = Handler(Looper.getMainLooper())
+     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-runtime") }
++    private val stopRequestIds = AtomicLong()
++    private val stopRequests = ConcurrentHashMap<Long, StopRequest>()
+     private val sinks = LinkedHashSet<EventSink>()
+     private val logDir = File(app.filesDir, "runtime/logs")
+     private val runtimeLogs = RuntimeLogs(
+@@ -90,6 +116,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+     /** Mode of the current (or last) launched process. */
+     @Volatile private var runSafe = false
+     @Volatile private var runGen = 0
++    @Volatile private var activeStartTicket: Long? = null
+     @Volatile private var stopGen = -1
+     @Volatile private var resetting = false
+     @Volatile private var pendingRootCleanup: DshProcess? = null
+@@ -117,6 +144,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+ 
+     /** The process being started or running is a safe-mode one. */
+     val safeRun: Boolean get() = runSafe
++    internal val runtimeGeneration: Int get() = runGen
+ 
+     init {
+         phase = try {
+@@ -305,14 +333,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         phoneStorage: Boolean = false,
+         mode: String? = null,
+         visualReplies: Boolean = pendingVisualReplies,
+-    ) {
++    ): Long? {
+         pendingPhoneStorage = phoneStorage
+         pendingVisualReplies = visualReplies
+-        if (phase in setOf(Phase.RUNNING, Phase.STARTING, Phase.INSTALLING, Phase.STOPPING) || resetting) return
++        if (phase in setOf(Phase.RUNNING, Phase.STARTING, Phase.INSTALLING, Phase.STOPPING) || resetting) return null
+         pendingEnv = env
+         val next = SafePolicy.onStartRequest(safeState, mode)
+         if (next != safeState) setSafeState(next, if (next == SafeState.ON) SafePolicy.REASON_MANUAL else safeReason)
+         val ticket = rootStartupGate.begin(RootStartupGate.Kind.START)
++        activeStartTicket = ticket.id
+         setPhase(Phase.STARTING)
+         prepareRootRun(ticket) { accepted ->
+             if (!accepted) {
+@@ -332,6 +361,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+                 setPhase(Phase.ERROR)
+             }
+         }
++        return ticket.id
+     }
+ 
+     private fun sendForegroundService(intent: Intent) {
+@@ -367,17 +397,50 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         null
+     }
+ 
+-    fun stop() {
+-        stopGen = runGen
+-        managedSkillGate.stop(runGen)
+-        rootStartupGate.invalidate()
+-        if (phase == Phase.INSTALLING) {
+-            setPhase(if (installer.isCurrent()) Phase.INSTALLED else Phase.NOT_INSTALLED)
++    fun stop(onDone: (Throwable?) -> Unit) {
++        requestStop(onDone, startTicketOwner = null)
++    }
++
++    fun stopOwnedStart(ticketId: Long, onDone: (Throwable?) -> Unit) {
++        val ticket = RootStartupGate.Ticket(ticketId, RootStartupGate.Kind.START)
++        if (activeStartTicket != ticketId || !rootStartupGate.invalidate(ticket)) {
++            onDone(IllegalStateException("start request is no longer current"))
++            return
+         }
+-        cancelPendingInstall()
+-        Thread({ PhoneControl.get(app).background.cancelUnwantedPending() }, "dsh-root-cancel").start()
+-        val intent = Intent(app, DshService::class.java).setAction(DshService.ACTION_STOP)
+-        app.startService(intent)
++        requestStop(onDone, startTicketOwner = ticketId, gateInvalidated = true)
++    }
++
++    private fun requestStop(
++        onDone: (Throwable?) -> Unit,
++        startTicketOwner: Long?,
++        gateInvalidated: Boolean = false,
++    ) {
++        val requestId = stopRequestIds.incrementAndGet()
++        val generation = runGen
++        stopRequests[requestId] = StopRequest(generation, startTicketOwner, onDone)
++        try {
++            stopGen = generation
++            managedSkillGate.stop(generation)
++            if (!gateInvalidated) rootStartupGate.invalidate()
++            if (phase == Phase.INSTALLING) {
++                setPhase(if (installer.isCurrent()) Phase.INSTALLED else Phase.NOT_INSTALLED)
++            }
++            cancelPendingInstall()
++            Thread({ PhoneControl.get(app).background.cancelUnwantedPending() }, "dsh-root-cancel").start()
++            val intent = Intent(app, DshService::class.java).setAction(DshService.ACTION_STOP)
++                .putExtra(DshService.EXTRA_STOP_REQUEST, requestId)
++                .putExtra(DshService.EXTRA_STOP_GENERATION, generation)
++            if (app.startService(intent) == null) {
++                finishStopRequest(requestId, IllegalStateException("runtime service did not accept stop"))
++            }
++        } catch (error: Throwable) {
++            finishStopRequest(requestId, error)
++        }
++    }
++
++    private fun finishStopRequest(requestId: Long, error: Throwable?) {
++        if (requestId == 0L) return
++        stopRequests.remove(requestId)?.finish(error)
+     }
+ 
+     /** Private bundled-skill transaction; never falls back to a different executor/root. */
+@@ -514,9 +577,30 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+         }
+     }
+ 
+-    @Synchronized internal fun stopProcess() {
+-        rootStartupGate.invalidate()
+-        if (phase == Phase.INSTALLING) return
++    @Synchronized internal fun stopProcess(requestId: Long = 0L, expectedGeneration: Int? = null): Boolean {
++        if (requestId != 0L) {
++            val request = stopRequests[requestId] ?: return false
++            if (!request.belongsTo(runGen)) {
++                finishStopRequest(requestId, IllegalStateException("stop request belongs to an earlier runtime"))
++                return false
++            }
++            val owner = request.startTicketOwner
++            if (owner != null && !request.belongsToStart(activeStartTicket ?: 0L)) {
++                finishStopRequest(requestId, IllegalStateException("start request is no longer current"))
++                return false
++            }
++        }
++        if (expectedGeneration != null && expectedGeneration != runGen) {
++            if (requestId != 0L) finishStopRequest(requestId, IllegalStateException("stop request belongs to an earlier runtime"))
++            return false
++        }
++        if (requestId == 0L || stopRequests[requestId]?.startTicketOwner == null) {
++            rootStartupGate.invalidate()
++        }
++        if (phase == Phase.INSTALLING) {
++            finishStopRequest(requestId, null)
++            return true
++        }
+         stopGen = runGen
+         val p = process
+         if (p == null) {
+@@ -524,29 +608,49 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+             if (pending != null) {
+                 worker.execute {
+                     pending.stop()
+-                    if (pending.awaitExit(15_000) && pending.rootCleanupConfirmed) {
++                    val stopped = runCatching { pending.awaitExit(15_000) && pending.rootCleanupConfirmed }
++                    if (stopped.getOrDefault(false)) {
+                         clearPendingRootCleanup(pending)
++                        finishStopRequest(requestId, null)
+                     } else {
+                         log("[dsh-app] previous root cleanup remains unconfirmed; retry stop or reset", "system")
++                        finishStopRequest(requestId, stopped.exceptionOrNull() ?: IllegalStateException("runtime stop or root cleanup is unconfirmed"))
+                     }
+                 }
+-                return
++                return true
+             }
+             if (phase == Phase.STARTING) {
+                 // The launch is still queued on the worker: finish the stop behind it.
+                 setPhase(Phase.STOPPING)
+                 worker.execute {
+                     val launched = process
+-                    if (launched != null) launched.stop() else if (!resetting && phase == Phase.STOPPING) setPhase(Phase.INSTALLED)
++                    if (launched != null) {
++                        launched.stop()
++                        finishStopRequest(requestId, awaitStopResult(launched))
++                    } else {
++                        if (!resetting && phase == Phase.STOPPING) setPhase(Phase.INSTALLED)
++                        finishStopRequest(requestId, null)
++                    }
+                 }
+             } else if (!resetting && phase != Phase.NOT_INSTALLED && phase != Phase.ERROR) {
+                 // Keep ERROR: the service's own stop after a crash must not hide the failure.
+                 setPhase(Phase.INSTALLED)
++                finishStopRequest(requestId, null)
++            } else {
++                finishStopRequest(requestId, null)
+             }
+-            return
++            return true
+         }
+         setPhase(Phase.STOPPING)
+         p.stop()
++        worker.execute { finishStopRequest(requestId, awaitStopResult(p)) }
++        return true
++    }
++
++    private fun awaitStopResult(process: DshProcess): Throwable? = try {
++        if (process.awaitExit()) null else IllegalStateException("runtime stop or root cleanup is unconfirmed")
++    } catch (error: Throwable) {
++        error
+     }
+ 
+     /** The default network changed: point the guest's resolv.conf at its DNS. */
+@@ -876,7 +980,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+ 
+     @Synchronized override fun onReady(source: DshProcess, baseUrl: String, token: String) {
+         // A late report from a stopped or replaced process.
+-        if (source !== process || phase == Phase.STOPPING) return
++        if (!acceptsRunReady(source === process, phase, runGen, stopGen, resetting)) return
+         DshService.cancelStoppedAlert(app)
+         this.baseUrl = baseUrl
+         this.token = token
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
+index 3bc193a1..5bc4a75e 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeInstaller.kt
+@@ -404,7 +404,7 @@ internal fun File.deleteRecursivelySafely(
+     // A mount keeps its directory alive, so a missing tree has nothing mounted under it.
+     if (!present(files)) return
+     mounts.assertDeletable(this, allowWithoutHostProof)
+-    deleteRecursivelyLenient(files)
++    if (files == null) deleteRecursivelyLenient() else files.delete(this, recursive = true)
+     if (mounts.strict && present(files)) {
+         throw IllegalStateException(
+             "could not delete $path completely; what remains is likely root-owned and needs the root-side " +
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt
+index d44069c4..e30f5782 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimePlugin.kt
+@@ -7,6 +7,8 @@ import android.content.Context
+ import android.content.Intent
+ import android.net.Uri
+ import android.os.Build
++import android.os.Handler
++import android.os.Looper
+ import android.os.PowerManager
+ import android.provider.Settings
+ import io.flutter.embedding.engine.plugins.FlutterPlugin
+@@ -33,6 +35,7 @@ class RuntimePlugin :
+     private var activity: ActivityPluginBinding? = null
+     private var pendingStorageResult: MethodChannel.Result? = null
+     private var managedSkillOwner: ManagedSkillOwner? = null
++    private val main = Handler(Looper.getMainLooper())
+ 
+     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+         appContext = binding.applicationContext
+@@ -98,17 +101,28 @@ class RuntimePlugin :
+             "start" -> {
+                 val env = (call.argument<Map<String, Any?>>("env") ?: emptyMap())
+                     .mapNotNull { (k, v) -> v?.toString()?.let { k to it } }.toMap()
+-                controller.start(
++                val accepted = controller.start(
+                     env,
+                     phoneStorage = call.argument<Boolean>("phoneStorage") == true,
+                     mode = call.argument<String>("mode"),
+                     visualReplies = call.argument<Boolean>("visualReplies") != false,
+                 )
+-                result.success(null)
++                if (accepted != null) {
++                    result.success(if (call.argument<Boolean>("returnTicket") == true) accepted else null)
++                } else {
++                    result.error("start_busy", "runtime cannot start in its current phase", null)
++                }
+             }
+             "stop" -> {
+-                controller.stop()
+-                result.success(null)
++                val startTicket = call.argument<Number>("startTicket")?.toLong()
++                val onDone: (Throwable?) -> Unit = { error ->
++                    main.post {
++                        if (error == null) result.success(null)
++                        else result.error("stop_failed", error.message, null)
++                    }
++                }
++                if (startTicket == null) controller.stop(onDone)
++                else controller.stopOwnedStart(startTicket, onDone)
+             }
+             "getLogs" -> result.success(controller.recentLogs(call.argument<Int>("lines") ?: 500))
+             "getLogSnapshot" -> result.success(controller.logSnapshot((call.argument<Int>("lines") ?: 300).coerceIn(0, 2000)))
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/ProcessLaunchGuardTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/ProcessLaunchGuardTest.kt
+index 1c999347..3d142d60 100644
+--- a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/ProcessLaunchGuardTest.kt
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/ProcessLaunchGuardTest.kt
+@@ -225,6 +225,14 @@ class ProcessLaunchGuardTest {
+     ): Set<Token> {
+         if (path != rootProbeService) return emptySet()
+         val start = sourceSection(source, "override fun start(", "override fun stop(")
++        val recovery = sourceSection(
++            source,
++            "recovered = OwnedRuncStateRecovery.recover(",
++            "\n                    ) {",
++        )
++        check(recovery.start >= start.start && recovery.end <= start.end) {
++            "Review the owned runc recovery placement"
++        }
+         val stop = sourceSection(source, "override fun stop(", "override fun waitExit(")
+         val delete = sourceSection(source, "private fun delete(", "override fun onDestroy()")
+         val destroy = sourceSection(source, "override fun onDestroy()", "private fun resolveRunc()")
+@@ -238,6 +246,11 @@ class ProcessLaunchGuardTest {
+         ) {
+             "Review the root runc launch argv handoff"
+         }
++        check(
++            "ProcessBuilder(commandArgv).redirectErrorStream(true).start()" in recovery.text,
++        ) {
++            "Review the owned runc state recovery command"
++        }
+         check(
+             "val runcPath = resolveRunc()" in stop.text &&
+                 "ProcessBuilder(listOf(runcPath, \"--root\", stateRoot, \"kill\", containerId, \"KILL\"))" in stop.text &&
+@@ -266,15 +279,20 @@ class ProcessLaunchGuardTest {
+         }
+ 
+         val runcCalls = calls.filter { it.text == "ProcessBuilder" }
+-        check(runcCalls.size == 5) { "Review all RootProbeService process launches" }
++        check(runcCalls.size == 6) { "Review all RootProbeService process launches" }
+         val startCalls = callsInSection(runcCalls, start, "ProcessBuilder")
++        val recoveryCalls = callsInSection(runcCalls, recovery, "ProcessBuilder")
++        val engineStartCalls = startCalls - recoveryCalls
+         val stopCalls = callsInSection(runcCalls, stop, "ProcessBuilder")
+         val deleteCalls = callsInSection(runcCalls, delete, "ProcessBuilder")
+         val destroyCalls = callsInSection(runcCalls, destroy, "ProcessBuilder")
+-        check(startCalls.size == 1 && stopCalls.size == 1 && deleteCalls.size == 1 && destroyCalls.size == 2) {
++        check(
++            engineStartCalls.size == 1 && recoveryCalls.size == 1 && stopCalls.size == 1 &&
++                deleteCalls.size == 1 && destroyCalls.size == 2,
++        ) {
+             "Review RootProbeService launch methods and counts"
+         }
+-        val reviewed = startCalls + stopCalls + deleteCalls + destroyCalls
++        val reviewed = engineStartCalls + recoveryCalls + stopCalls + deleteCalls + destroyCalls
+ 
+         val client = File(root, rootRuncClient).readText()
+         val fixedRuncArgv = Regex(
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGateTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGateTest.kt
+index d82c2b25..1b77b6bc 100644
+--- a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGateTest.kt
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RootStartupGateTest.kt
+@@ -92,4 +92,49 @@ class RootStartupGateTest {
+         assertFalse(s.gate.consume(0, RootStartupGate.Kind.INSTALL))
+         assertFalse(s.gate.consume(fresh.id, RootStartupGate.Kind.START))
+     }
++
++    @Test fun ownerCancellationInvalidatesOnlyItsTicket() {
++        val s = Startup()
++        val old = s.request(RootStartupGate.Kind.START)
++        s.worker.run(); s.main.run()
++        val fresh = s.request(RootStartupGate.Kind.START)
++        s.worker.run(); s.main.run()
++
++        assertFalse(s.gate.invalidate(old))
++        assertTrue(s.gate.current(fresh))
++        assertTrue(s.gate.consume(fresh.id, RootStartupGate.Kind.START))
++    }
++
++    @Test fun consumedTicketRemainsCancellableByItsOwner() {
++        val s = Startup()
++        val ticket = s.request(RootStartupGate.Kind.START)
++        s.worker.run(); s.main.run()
++
++        assertTrue(s.gate.consume(ticket.id, RootStartupGate.Kind.START))
++        assertTrue(s.gate.invalidate(ticket))
++        assertFalse(s.gate.current(ticket))
++    }
++
++    @Test fun ownerCancellationDuringPreparationRejectsLateDispatch() {
++        val s = Startup()
++        val ticket = s.request(RootStartupGate.Kind.START)
++        s.worker.run()
++
++        assertTrue(s.gate.invalidate(ticket))
++        s.main.run()
++        s.service(ticket)
++
++        assertEquals(listOf("prepare", "rejected:${ticket.id}"), s.effects)
++    }
++
++    @Test fun ownerCancellationAfterDispatchRejectsServiceStart() {
++        val s = Startup()
++        val ticket = s.request(RootStartupGate.Kind.START)
++        s.worker.run(); s.main.run()
++
++        assertTrue(s.gate.invalidate(ticket))
++        s.service(ticket)
++
++        assertEquals(listOf("prepare", "intent:${ticket.id}"), s.effects)
++    }
+ }
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeMountGuardTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeMountGuardTest.kt
+index 5d87a880..f657995d 100644
+--- a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeMountGuardTest.kt
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeMountGuardTest.kt
+@@ -1,7 +1,11 @@
+ package io.github.ccch1mneyyy.dsh_app.runtime
+ 
+ import java.io.File
++import java.nio.file.FileVisitResult
+ import java.nio.file.Files
++import java.nio.file.Path
++import java.nio.file.SimpleFileVisitor
++import java.nio.file.attribute.BasicFileAttributes
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+@@ -80,10 +84,24 @@ class RuntimeMountGuardTest {
+             val keep = File(tree, "root/data.txt")
+             keep.writeText("user data")
+             val mounts = MountGuard(emptyList(), listOf(MountEntry(File(tree, "dev").absolutePath, shared = true)))
+-            val e = assertThrows(IllegalStateException::class.java) { tree.deleteRecursivelySafely(mounts) }
++            val deletes = mutableListOf<Pair<String, Boolean>>()
++            val access = object : RuntimeFileAccess {
++                override fun file(file: File): File = file
++                override fun isSymlink(file: File): Boolean = Files.isSymbolicLink(file.toPath())
++                override fun delete(file: File, recursive: Boolean): Boolean {
++                    deletes += file.path to recursive
++                    return false
++                }
++                override fun readText(file: File): String = file.readText()
++                override fun close() {}
++            }
++            val e = assertThrows(IllegalStateException::class.java) {
++                tree.deleteRecursivelySafely(mounts, files = access)
++            }
+             assertTrue(e.message!!.contains("mounted there"))
+             assertTrue(keep.exists())
+             assertTrue(tree.exists())
++            assertTrue(deletes.isEmpty())
+         } finally { base.deleteRecursively() }
+     }
+ 
+@@ -109,7 +127,7 @@ class RuntimeMountGuardTest {
+         } finally { base.deleteRecursively() }
+     }
+ 
+-    @Test fun rootFileAccessDeletesEmptyDirectoriesAndDoesNotFollowSymlinks() {
++    @Test fun rootFileAccessDeletesTheGuardedTreeOnceWithoutFollowingSymlinks() {
+         val base = tempDir("root-delete")
+         try {
+             val tree = File(base, "staging")
+@@ -123,14 +141,33 @@ class RuntimeMountGuardTest {
+             target.writeText("keep")
+             val link = File(tree, "outside-link")
+             Files.createSymbolicLink(link.toPath(), target.toPath())
++            val outsideDir = File(base, "outside-dir").apply { mkdirs() }
++            val outsideData = File(outsideDir, "keep.txt").apply { writeText("keep") }
++            Files.createSymbolicLink(File(tree, "outside-dir-link").toPath(), outsideDir.toPath())
++            Files.createSymbolicLink(File(nested, "dangling-link").toPath(), File(base, "missing").toPath())
+             val access = object : RuntimeFileAccess {
+-                val recursiveDeletes = mutableSetOf<String>()
+-                val ordinaryDeletes = mutableSetOf<String>()
++                val deletes = mutableListOf<Pair<String, Boolean>>()
+                 override fun file(file: File): File = file
+                 override fun isSymlink(file: File): Boolean = Files.isSymbolicLink(file.toPath())
+                 override fun delete(file: File, recursive: Boolean): Boolean {
+-                    if (recursive) recursiveDeletes += file.path else ordinaryDeletes += file.path
+-                    return if (recursive) file.deleteRecursively() else file.delete()
++                    deletes += file.path to recursive
++                    if (!recursive) return file.delete()
++                    return try {
++                        Files.walkFileTree(file.toPath(), object : SimpleFileVisitor<Path>() {
++                            override fun visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult {
++                                Files.deleteIfExists(path)
++                                return FileVisitResult.CONTINUE
++                            }
++                            override fun postVisitDirectory(path: Path, error: java.io.IOException?): FileVisitResult {
++                                if (error != null) throw error
++                                Files.deleteIfExists(path)
++                                return FileVisitResult.CONTINUE
++                            }
++                        })
++                        true
++                    } catch (_: java.io.IOException) {
++                        false
++                    }
+                 }
+                 override fun readText(file: File): String = file.readText()
+                 override fun close() {}
+@@ -143,11 +180,13 @@ class RuntimeMountGuardTest {
+ 
+             assertFalse(tree.exists())
+             assertTrue(target.exists())
++            assertTrue(outsideData.exists())
+             assertFalse(link.exists())
+-            assertTrue(access.recursiveDeletes.contains(empty.path))
+-            assertTrue(access.recursiveDeletes.contains(nested.path))
+-            assertTrue(access.recursiveDeletes.contains(tree.path))
+-            assertTrue(access.ordinaryDeletes.contains(ordinary.path))
++            assertFalse(Files.isSymbolicLink(File(nested, "dangling-link").toPath()))
++            assertFalse(Files.isSymbolicLink(File(tree, "outside-dir-link").toPath()))
++            assertTrue(access.deletes.contains(tree.path to true))
++            assertEquals(listOf(tree.path to true), access.deletes)
++            assertFalse(ordinary.exists())
+         } finally { base.deleteRecursively() }
+     }
+ 
+@@ -175,6 +214,36 @@ class RuntimeMountGuardTest {
+         } finally { base.deleteRecursively() }
+     }
+ 
++    @Test fun strictRootDeletionReportsWhenTheRecursiveBackendLeavesTheTree() {
++        val base = tempDir("guard-root-delete-failed")
++        try {
++            val tree = File(base, "rootfs")
++            File(tree, "root/data.txt").apply { parentFile!!.mkdirs(); writeText("keep") }
++            val deletes = mutableListOf<Pair<String, Boolean>>()
++            val access = object : RuntimeFileAccess {
++                override fun file(file: File): File = file
++                override fun isSymlink(file: File): Boolean = Files.isSymbolicLink(file.toPath())
++                override fun delete(file: File, recursive: Boolean): Boolean {
++                    deletes += file.path to recursive
++                    return false
++                }
++                override fun readText(file: File): String = file.readText()
++                override fun close() {}
++            }
++
++            val error = assertThrows(IllegalStateException::class.java) {
++                tree.deleteRecursivelySafely(
++                    MountGuard(emptyList(), emptyList(), strict = true),
++                    files = access,
++                )
++            }
++
++            assertTrue(error.message!!.contains("could not delete"))
++            assertTrue(File(tree, "root/data.txt").exists())
++            assertEquals(listOf(tree.path to true), deletes)
++        } finally { base.deleteRecursively() }
++    }
++
+     @Test fun missingTreesNeedNoProofEvenInStrictBuilds() {
+         val base = tempDir("guard-absent")
+         try {
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeResetMountGuardTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeResetMountGuardTest.kt
+index 23f91d2d..400e8de8 100644
+--- a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeResetMountGuardTest.kt
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeResetMountGuardTest.kt
+@@ -15,6 +15,7 @@ class RuntimeResetMountGuardTest {
+ 
+     private class RecordingFileAccess : RuntimeFileAccess {
+         val touched = mutableListOf<String>()
++        val deletes = mutableListOf<Pair<String, Boolean>>()
+         override fun file(file: File): File {
+             touched += file.path
+             return file
+@@ -23,8 +24,10 @@ class RuntimeResetMountGuardTest {
+             touched += file.path
+             return Files.isSymbolicLink(file.toPath())
+         }
+-        override fun delete(file: File, recursive: Boolean): Boolean =
+-            if (recursive) file.deleteRecursively() else file.delete()
++        override fun delete(file: File, recursive: Boolean): Boolean {
++            deletes += file.path to recursive
++            return if (recursive) file.deleteRecursively() else file.delete()
++        }
+         override fun readText(file: File): String {
+             touched += file.path
+             return file.readText()
+@@ -149,7 +152,7 @@ class RuntimeResetMountGuardTest {
+             assertFalse(runtime.exists())
+             assertFalse(retired.exists())
+             assertEquals("{}", File(keep, "root/.dsh/dsh-go/ui.json").readText())
+-            assertTrue(files.touched.any { it.endsWith("/rootfs/root/.dsh") })
++            assertEquals(listOf(retired.path to true), files.deletes)
+         } finally {
+             base.deleteRecursively()
+         }
+diff --git a/app/lib/runtime/runtime_bridge.dart b/app/lib/runtime/runtime_bridge.dart
+index dabadf6f..638de596 100644
+--- a/app/lib/runtime/runtime_bridge.dart
++++ b/app/lib/runtime/runtime_bridge.dart
+@@ -571,12 +571,28 @@ class RuntimeBridge {
+     bool phoneStorage = false,
+     EngineMode? mode,
+     bool visualReplies = true,
+-  }) => _methods.invokeMethod<void>('start', {
+-    'env': env,
+-    'phoneStorage': phoneStorage,
+-    'mode': mode?.name,
+-    'visualReplies': visualReplies,
+-  });
++  }) => _methods.invokeMethod<void>('start', _startArguments(env, phoneStorage, mode, visualReplies));
++
++  Future<int> startOwned({
++    Map<String, String> env = const {},
++    bool phoneStorage = false,
++    EngineMode? mode,
++    bool visualReplies = true,
++  }) async {
++    final arguments = _startArguments(env, phoneStorage, mode, visualReplies)..['returnTicket'] = true;
++    final ticket = await _methods.invokeMethod<int>('start', arguments);
++    if (ticket == null || ticket <= 0) throw StateError('runtime start returned no owner ticket');
++    return ticket;
++  }
++
++  Map<String, Object?> _startArguments(
++    Map<String, String> env,
++    bool phoneStorage,
++    EngineMode? mode,
++    bool visualReplies,
++  ) => {'env': env, 'phoneStorage': phoneStorage, 'mode': mode?.name, 'visualReplies': visualReplies};
++
++  Future<void> stopOwnedStart(int ticket) => _methods.invokeMethod<void>('stop', {'startTicket': ticket});
+ 
+   Future<LastKnownGood> lastKnownGood() async {
+     final map = await _methods.invokeMapMethod<Object?, Object?>('lastKnownGood');
+diff --git a/app/lib/runtime/runtime_state.dart b/app/lib/runtime/runtime_state.dart
+index 0ae96957..39459fb4 100644
+--- a/app/lib/runtime/runtime_state.dart
++++ b/app/lib/runtime/runtime_state.dart
+@@ -109,14 +109,26 @@ class LocalRuntimeController extends Notifier<LocalRuntimeState> {
+     return _bridge.start(phoneStorage: settings.phoneStorage, visualReplies: settings.visualReplies);
+   }
+ 
++  Future<int> startOwned() {
++    final settings = ref.read(settingsProvider);
++    return _bridge.startOwned(phoneStorage: settings.phoneStorage, visualReplies: settings.visualReplies);
++  }
++
+   /// Starts in [mode]; [EngineMode.normal] from safe mode begins the two-minute trial.
+   Future<void> startIn(EngineMode mode) {
+     final settings = ref.read(settingsProvider);
+     return _bridge.start(phoneStorage: settings.phoneStorage, visualReplies: settings.visualReplies, mode: mode);
+   }
+ 
++  Future<int> startInOwned(EngineMode mode) {
++    final settings = ref.read(settingsProvider);
++    return _bridge.startOwned(phoneStorage: settings.phoneStorage, visualReplies: settings.visualReplies, mode: mode);
++  }
++
+   Future<void> stop() => _bridge.stop();
+ 
++  Future<void> stopOwnedStart(int ticket) => _bridge.stopOwnedStart(ticket);
++
+   Future<void> reset() => resetKeeping(const ResetKeep());
+ 
+   /// Resets the runtime; [keep] comes back with the next install.
+diff --git a/app/lib/state/engine_control.dart b/app/lib/state/engine_control.dart
+index ed71a127..a3e097cc 100644
+--- a/app/lib/state/engine_control.dart
++++ b/app/lib/state/engine_control.dart
+@@ -12,17 +12,26 @@ import '../runtime/runtime_state.dart';
+ abstract final class EngineControl {
+   /// Stops the local DSH, waits until the process has actually exited, then starts it again.
+   /// [mode] null keeps the current mode (a restart in safe mode stays in safe mode).
+-  static Future<void> restart(ProviderContainer container, {EngineMode? mode}) async {
++  static Future<void> restart(
++    ProviderContainer container, {
++    EngineMode? mode,
++    bool Function()? isCurrent,
++    Future<void>? cancelRequested,
++    Duration stopTimeout = const Duration(seconds: 20),
++  }) async {
+     final runtime = container.read(localRuntimeProvider.notifier);
+     final phase = container.read(localRuntimeProvider).status.phase;
+     if (phase == RuntimePhase.running || phase == RuntimePhase.starting || phase == RuntimePhase.stopping) {
+-      await _stopAndWait(container);
+-    }
+-    if (mode == null) {
+-      await runtime.start();
+-    } else {
+-      await runtime.startIn(mode);
++      await _stopAndWait(container, timeout: stopTimeout);
+     }
++    if (isCurrent != null && !isCurrent()) throw StateError('restart cancelled');
++    await _startAndWait(
++      container,
++      () => mode == null ? runtime.startOwned() : runtime.startInOwned(mode),
++      isCurrent: isCurrent,
++      cancelRequested: cancelRequested,
++      stopOwnedStart: runtime.stopOwnedStart,
++    );
+   }
+ 
+   /// Starts the engine unless it is already starting or running.
+@@ -66,7 +75,10 @@ abstract final class EngineControl {
+     return changed;
+   }
+ 
+-  static Future<void> _stopAndWait(ProviderContainer container) async {
++  static Future<void> _stopAndWait(
++    ProviderContainer container, {
++    Duration timeout = const Duration(seconds: 20),
++  }) async {
+     final stopped = Completer<void>();
+     final sub = container.listen<RuntimePhase>(localRuntimeProvider.select((s) => s.status.phase), (_, next) {
+       if (!next.isBusy && next != RuntimePhase.running && !stopped.isCompleted) {
+@@ -74,11 +86,58 @@ abstract final class EngineControl {
+       }
+     });
+     try {
+-      if (container.read(localRuntimeProvider).status.phase != RuntimePhase.stopping) {
+-        await container.read(localRuntimeProvider.notifier).stop();
++      final stop = container.read(localRuntimeProvider).status.phase == RuntimePhase.stopping
++          ? Future<void>.value()
++          : container.read(localRuntimeProvider.notifier).stop();
++      await Future.wait<void>([stop, stopped.future], eagerError: true).timeout(timeout);
++    } finally {
++      sub.close();
++    }
++  }
++
++  static Future<void> _startAndWait(
++    ProviderContainer container,
++    Future<int> Function() start, {
++    bool Function()? isCurrent,
++    Future<void>? cancelRequested,
++    required Future<void> Function(int ticket) stopOwnedStart,
++  }) async {
++    final ready = Completer<void>();
++    var starting = false;
++    void observe(RuntimePhase phase) {
++      if (phase == RuntimePhase.starting) starting = true;
++      if (phase == RuntimePhase.running) {
++        if (!ready.isCompleted) ready.complete();
++      } else if (starting &&
++          (phase == RuntimePhase.error || phase == RuntimePhase.installed || phase == RuntimePhase.notInstalled)) {
++        if (!ready.isCompleted) {
++          final error = container.read(localRuntimeProvider).status.error;
++          ready.completeError(StateError(error?.isNotEmpty == true ? error! : 'runtime stopped before becoming ready'));
++        }
++      }
++    }
++
++    final sub = container.listen<RuntimePhase>(
++      localRuntimeProvider.select((s) => s.status.phase),
++      (_, next) => observe(next),
++    );
++    final readyResult = ready.future.then<(bool, Object?, StackTrace?)>(
++      (_) => (false, null, null),
++      onError: (Object error, StackTrace stack) => (false, error, stack),
++    );
++    final cancelResult = cancelRequested?.then<(bool, Object?, StackTrace?)>((_) => (true, null, null));
++    final outcomeFuture = cancelResult == null ? readyResult : Future.any([readyResult, cancelResult]);
++    try {
++      if (isCurrent != null && !isCurrent()) throw StateError('restart cancelled');
++      final startTicket = await start();
++      observe(container.read(localRuntimeProvider).status.phase);
++      if (startTicket <= 0) throw StateError('runtime start returned no owner ticket');
++      final (wasCancelled, error, stack) = await outcomeFuture;
++      if (wasCancelled || (isCurrent != null && !isCurrent())) {
++        await stopOwnedStart(startTicket);
++        throw StateError('restart cancelled');
+       }
+-      // DshProcess sends SIGTERM and escalates on its own; don't wait forever.
+-      await stopped.future.timeout(const Duration(seconds: 20), onTimeout: () {});
++      if (error != null) Error.throwWithStackTrace(error, stack!);
+     } finally {
+       sub.close();
+     }
+diff --git a/app/lib/state/phone_state.dart b/app/lib/state/phone_state.dart
+index 79d0ae1a..72ab4106 100644
+--- a/app/lib/state/phone_state.dart
++++ b/app/lib/state/phone_state.dart
+@@ -69,9 +69,10 @@ class PhoneState {
+ 
+ /// Outcome of flipping the master switch.
+ class PhoneToggleResult {
+-  const PhoneToggleResult({required this.ok, this.restarting = false});
++  const PhoneToggleResult({required this.ok, this.restarting = false, this.error});
+ 
+   final bool ok;
++  final String? error;
+ 
+   /// The local engine is restarting so the plugin mounts or unmounts.
+   final bool restarting;
+@@ -166,6 +167,7 @@ class PhoneController extends Notifier<PhoneState> {
+   /// loads plugins anyway: turning on is refused, turning off needs no restart.
+   Future<PhoneToggleResult> setEnabled(bool enabled) async {
+     if (state.toggling) return const PhoneToggleResult(ok: false);
++    final host = ref.read(activeHostProvider);
+     final runtime = ref.read(localRuntimeProvider).status;
+     if (enabled && runtime.inSafeMode) {
+       return const PhoneToggleResult(ok: false);
+@@ -178,12 +180,34 @@ class PhoneController extends Notifier<PhoneState> {
+       if (!ok) return const PhoneToggleResult(ok: false);
+       state = state.copyWith(status: state.status.copyWith(enabled: enabled));
+       final now = ref.read(localRuntimeProvider).status;
+-      if (!now.inSafeMode && (now.phase == RuntimePhase.running || now.phase == RuntimePhase.starting)) {
++      if (host.isLocal &&
++          !now.inSafeMode &&
++          (now.phase == RuntimePhase.running ||
++              now.phase == RuntimePhase.starting ||
++              now.phase == RuntimePhase.stopping)) {
+         restarting = true;
+-        unawaited(EngineControl.restart(ref.container));
++        final cancelRequested = Completer<void>();
++        final hostSubscription = ref.container.listen<HostRef>(activeHostProvider, (_, next) {
++          if (next != host && !cancelRequested.isCompleted) cancelRequested.complete();
++        });
++        ref.onDispose(() {
++          if (!cancelRequested.isCompleted) cancelRequested.complete();
++        });
++        try {
++          await EngineControl.restart(
++            ref.container,
++            isCurrent: () => ref.mounted && ref.read(activeHostProvider) == host,
++            cancelRequested: cancelRequested.future,
++          );
++        } finally {
++          hostSubscription.close();
++        }
+       }
+       unawaited(refreshStatus());
+       return PhoneToggleResult(ok: true, restarting: restarting);
++    } catch (error) {
++      if (ref.mounted) unawaited(refreshStatus());
++      return PhoneToggleResult(ok: false, restarting: restarting, error: error.toString());
+     } finally {
+       if (ref.mounted) state = state.copyWith(toggling: false);
+     }
+diff --git a/app/test/access/support.dart b/app/test/access/support.dart
+index 5c3fc0f8..4d4168dd 100644
+--- a/app/test/access/support.dart
++++ b/app/test/access/support.dart
+@@ -146,6 +146,13 @@ class FakeEngine extends LocalRuntimeController {
+     state = const LocalRuntimeState(loaded: true, status: RuntimeStatus(phase: RuntimePhase.starting));
+   }
+ 
++  @override
++  Future<int> startOwned() async {
++    await start();
++    state = state.copyWith(status: const RuntimeStatus(phase: RuntimePhase.running));
++    return starts.length;
++  }
++
+   @override
+   Future<void> stop() async {
+     stops++;
+diff --git a/app/test/features/auto_default_repair_test.dart b/app/test/features/auto_default_repair_test.dart
+index 364d333f..9bbbb881 100644
+--- a/app/test/features/auto_default_repair_test.dart
++++ b/app/test/features/auto_default_repair_test.dart
+@@ -65,6 +65,12 @@ class _Engine extends LocalRuntimeController {
+     _boot();
+     state = _running;
+   }
++
++  @override
++  Future<int> startOwned() async {
++    await start();
++    return 1;
++  }
+ }
+ 
+ class _Settings extends SettingsController {
+diff --git a/app/test/phone/phone_state_test.dart b/app/test/phone/phone_state_test.dart
+index f6bede35..5fbf250e 100644
+--- a/app/test/phone/phone_state_test.dart
++++ b/app/test/phone/phone_state_test.dart
+@@ -1,6 +1,8 @@
+ // PhoneController: loading, events, the master switch and its engine restart,
+ // safe mode and remote hosts, app rules.
+ 
++import 'dart:async';
++
+ import 'package:dsh_app/runtime/runtime_bridge.dart';
+ import 'package:dsh_app/runtime/runtime_state.dart';
+ import 'package:dsh_app/state/hosts_state.dart';
+@@ -15,14 +17,13 @@ void main() {
+   TestWidgetsFlutterBinding.ensureInitialized();
+ 
+   late PhoneTestRuntime runtime;
++  late _MutableActiveHost activeHost;
+ 
+   ProviderContainer make({RuntimeStatus engine = runningRuntime, HostRef host = HostRef.local}) {
+     runtime = PhoneTestRuntime(LocalRuntimeState(loaded: true, status: engine));
++    activeHost = _MutableActiveHost(host);
+     final c = ProviderContainer(
+-      overrides: [
+-        localRuntimeProvider.overrideWith(() => runtime),
+-        activeHostProvider.overrideWith(() => FixedActiveHost(host)),
+-      ],
++      overrides: [localRuntimeProvider.overrideWith(() => runtime), activeHostProvider.overrideWith(() => activeHost)],
+     );
+     addTearDown(c.dispose);
+     return c;
+@@ -91,6 +92,95 @@ void main() {
+     expect(runtime.starts, ['start']);
+   });
+ 
++  test('toggle remains busy until the restarted engine is ready', () async {
++    FakePhoneNative(status: phoneStatus(enabled: false)).install();
++    final c = make();
++    c.read(phoneProvider);
++    await settle();
++    runtime.deferReady = true;
++
++    var completed = false;
++    final toggling = c.read(phoneProvider.notifier).setEnabled(true).then((result) {
++      completed = true;
++      return result;
++    });
++    await settle();
++    expect(runtime.starts, ['start']);
++    expect(completed, isFalse);
++    expect(c.read(phoneProvider).toggling, isTrue);
++
++    runtime.markReady();
++    final result = await toggling;
++    expect(result.ok, isTrue);
++    expect(c.read(phoneProvider).toggling, isFalse);
++  });
++
++  test('host change during old stop cancels the new start', () async {
++    FakePhoneNative(status: phoneStatus(enabled: false)).install();
++    final c = make();
++    c.read(phoneProvider);
++    await settle();
++    runtime.onStop = () => activeHost.change(const HostRef.ssh('lab'));
++
++    final result = await c.read(phoneProvider.notifier).setEnabled(true);
++    expect(result.ok, isFalse);
++    expect(result.error, contains('restart cancelled'));
++    expect(runtime.starts, isEmpty);
++    expect(c.read(phoneProvider).toggling, isFalse);
++  });
++
++  test('host change after start acceptance stops that run before toggle settles', () async {
++    FakePhoneNative(status: phoneStatus(enabled: false)).install();
++    final c = make();
++    c.read(phoneProvider);
++    await settle();
++    runtime.deferReady = true;
++    runtime.ownedStopBarrier = Completer<void>();
++
++    var completed = false;
++    final toggling = c.read(phoneProvider.notifier).setEnabled(true).then((result) {
++      completed = true;
++      return result;
++    });
++    await settle();
++    expect(runtime.starts, ['start']);
++    expect(runtime.stoppedOwners, isEmpty);
++
++    activeHost.change(const HostRef.ssh('lab'));
++    await settle();
++    expect(runtime.stoppedOwners, [1]);
++    expect(completed, isFalse);
++    expect(c.read(phoneProvider).toggling, isTrue);
++
++    runtime.markReady();
++    await settle();
++    expect(completed, isFalse);
++    expect(c.read(phoneProvider).toggling, isTrue);
++
++    runtime.ownedStopBarrier!.complete();
++    final result = await toggling;
++    expect(result.ok, isFalse);
++    expect(result.error, contains('restart cancelled'));
++    expect(c.read(phoneProvider).toggling, isFalse);
++    expect(runtime.stoppedOwners, [1]);
++  });
++
++  test('a failed restarted engine is returned to the toggle result', () async {
++    FakePhoneNative(status: phoneStatus(enabled: false)).install();
++    final c = make();
++    c.read(phoneProvider);
++    await settle();
++    runtime.deferReady = true;
++
++    final toggling = c.read(phoneProvider.notifier).setEnabled(true);
++    await settle();
++    runtime.markFailed('root startup failed');
++    final result = await toggling;
++    expect(result.ok, isFalse);
++    expect(result.error, contains('root startup failed'));
++    expect(c.read(phoneProvider).toggling, isFalse);
++  });
++
+   test('turning on with the engine stopped does not start it', () async {
+     FakePhoneNative(status: phoneStatus(enabled: false)).install();
+     final c = make(engine: const RuntimeStatus(phase: RuntimePhase.installed));
+@@ -203,3 +293,17 @@ void main() {
+     expect(c.read(phoneProvider).status.background.mode, PhoneBackgroundMode.shizuku);
+   });
+ }
++
++class _MutableActiveHost extends ActiveHostController {
++  _MutableActiveHost(this.host);
++
++  HostRef host;
++
++  @override
++  HostRef build() => host;
++
++  void change(HostRef next) {
++    host = next;
++    state = next;
++  }
++}
+diff --git a/app/test/phone/support.dart b/app/test/phone/support.dart
+index 568c1d08..0aa3166d 100644
+--- a/app/test/phone/support.dart
++++ b/app/test/phone/support.dart
+@@ -2,6 +2,8 @@
+ // PhonePlugin.kt implements), plus a runtime that records restarts. Widget
+ // tests run the real PhoneChannel against it, so parsing is exercised too.
+ 
++import 'dart:async';
++
+ import 'package:dsh_app/runtime/runtime_bridge.dart';
+ import 'package:dsh_app/runtime/runtime_state.dart';
+ import 'package:dsh_app/state/hosts_state.dart';
+@@ -327,7 +329,12 @@ class PhoneTestRuntime extends LocalRuntimeController {
+ 
+   final LocalRuntimeState initial;
+   final starts = <String>[];
++  final stoppedOwners = <int>[];
+   int stops = 0;
++  int nextTicket = 1;
++  bool deferReady = false;
++  void Function()? onStop;
++  Completer<void>? ownedStopBarrier;
+ 
+   @override
+   LocalRuntimeState build() => initial;
+@@ -337,16 +344,47 @@ class PhoneTestRuntime extends LocalRuntimeController {
+ 
+   @override
+   Future<void> start() async {
++    await startOwned();
++  }
++
++  @override
++  Future<int> startOwned() async {
+     starts.add('start');
+-    state = state.copyWith(status: _with(RuntimePhase.running));
++    final ticket = nextTicket++;
++    state = state.copyWith(status: _with(deferReady ? RuntimePhase.starting : RuntimePhase.running));
++    return ticket;
+   }
+ 
++  void markReady() => state = state.copyWith(status: _with(RuntimePhase.running));
++
++  void markFailed(String error) => state = state.copyWith(
++    status: RuntimeStatus(phase: RuntimePhase.error, error: error),
++  );
++
+   @override
+-  Future<void> startIn(EngineMode mode) async => starts.add(mode.name);
++  Future<void> startIn(EngineMode mode) async {
++    await startInOwned(mode);
++  }
++
++  @override
++  Future<int> startInOwned(EngineMode mode) async {
++    starts.add(mode.name);
++    final ticket = nextTicket++;
++    state = state.copyWith(status: _with(deferReady ? RuntimePhase.starting : RuntimePhase.running));
++    return ticket;
++  }
+ 
+   @override
+   Future<void> stop() async {
+     stops++;
++    onStop?.call();
++    state = state.copyWith(status: _with(RuntimePhase.installed));
++  }
++
++  @override
++  Future<void> stopOwnedStart(int ticket) async {
++    stoppedOwners.add(ticket);
++    await ownedStopBarrier?.future;
+     state = state.copyWith(status: _with(RuntimePhase.installed));
+   }
+ 
+diff --git a/app/test/plugins/plugin_reload_test.dart b/app/test/plugins/plugin_reload_test.dart
+index 950173d0..b1706809 100644
+--- a/app/test/plugins/plugin_reload_test.dart
++++ b/app/test/plugins/plugin_reload_test.dart
+@@ -62,6 +62,13 @@ class _Runtime extends RecordingRuntime {
+     if (fail) throw StateError('restart failed');
+     return super.start();
+   }
++
++  @override
++  Future<int> startOwned() async {
++    calls.add('start');
++    if (fail) throw StateError('restart failed');
++    return super.startOwned();
++  }
+ }
+ 
+ Future<({ProviderContainer container, _Runtime runtime, FakePluginCarrier carrier})> _fixture({
+diff --git a/app/test/plugins/plugin_reload_widget_test.dart b/app/test/plugins/plugin_reload_widget_test.dart
+index 36ae389b..706b3071 100644
+--- a/app/test/plugins/plugin_reload_widget_test.dart
++++ b/app/test/plugins/plugin_reload_widget_test.dart
+@@ -34,6 +34,14 @@ class _Runtime extends RecordingRuntime {
+     await super.start();
+     emit(_running);
+   }
++
++  @override
++  Future<int> startOwned() async {
++    if (fail) throw StateError('restart failed');
++    final ticket = await super.startOwned();
++    emit(_running);
++    return ticket;
++  }
+ }
+ 
+ class _Active extends ActiveHostController {
+diff --git a/app/test/runtime/runtime_controller_test.dart b/app/test/runtime/runtime_controller_test.dart
+index a7ba4163..b68e3c75 100644
+--- a/app/test/runtime/runtime_controller_test.dart
++++ b/app/test/runtime/runtime_controller_test.dart
+@@ -2,13 +2,22 @@ import 'dart:async';
+ 
+ import 'package:dsh_app/runtime/runtime_bridge.dart';
+ import 'package:dsh_app/runtime/runtime_state.dart';
++import 'package:dsh_app/state/engine_control.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter/services.dart';
+ import 'package:flutter_test/flutter_test.dart';
++import 'package:shared_preferences/shared_preferences.dart';
+ 
+ class _Bridge extends RuntimeBridge {
+   final stream = StreamController<RuntimeEvent>.broadcast(sync: true);
+   final initialStatus = Completer<RuntimeStatus>();
+   final initialLogs = Completer<RuntimeLogSnapshot>();
++  final stopResult = Completer<void>();
++  final stopOwnedResult = Completer<void>();
++  final ownedStopTickets = <int>[];
++  var starts = 0;
++  var deferReady = false;
++  var nextTicket = 1;
+ 
+   @override
+   Stream<RuntimeEvent> get events => stream.stream;
+@@ -16,9 +25,43 @@ class _Bridge extends RuntimeBridge {
+   Future<RuntimeStatus> status() => initialStatus.future;
+   @override
+   Future<RuntimeLogSnapshot> logSnapshot({int lines = 300}) => initialLogs.future;
++  @override
++  Future<void> stop() => stopResult.future;
++  @override
++  Future<void> stopOwnedStart(int ticket) async {
++    ownedStopTickets.add(ticket);
++    await stopOwnedResult.future;
++    stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
++  }
++
++  @override
++  Future<void> start({
++    Map<String, String> env = const {},
++    bool phoneStorage = false,
++    bool visualReplies = true,
++    EngineMode? mode,
++  }) async {
++    await startOwned(env: env, phoneStorage: phoneStorage, visualReplies: visualReplies, mode: mode);
++  }
++
++  @override
++  Future<int> startOwned({
++    Map<String, String> env = const {},
++    bool phoneStorage = false,
++    bool visualReplies = true,
++    EngineMode? mode,
++  }) async {
++    starts++;
++    final ticket = nextTicket++;
++    stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.starting)));
++    if (!deferReady) stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.running)));
++    return ticket;
++  }
+ }
+ 
+ void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
+   late _Bridge bridge;
+   late ProviderContainer container;
+   setUp(() {
+@@ -30,9 +73,32 @@ void main() {
+     container.dispose();
+     await bridge.stream.close();
+   });
++  setUp(() => SharedPreferences.setMockInitialValues({}));
+ 
+   Future<void> flush() => Future<void>.delayed(Duration.zero);
+ 
++  test('ordinary start omits owner ticket and restart start returns one', () async {
++    final calls = <MethodCall>[];
++    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    const channel = MethodChannel('dsh/runtime');
++    messenger.setMockMethodCallHandler(channel, (call) async {
++      calls.add(call);
++      return call.method == 'start' && (call.arguments as Map)['returnTicket'] == true ? 73 : null;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
++
++    final bridge = RuntimeBridge();
++    await bridge.start();
++    final ticket = await bridge.startOwned();
++    await bridge.stopOwnedStart(ticket);
++
++    expect(ticket, 73);
++    expect(calls.map((call) => call.method), ['start', 'start', 'stop']);
++    expect((calls[0].arguments as Map).containsKey('returnTicket'), isFalse);
++    expect((calls[1].arguments as Map)['returnTicket'], isTrue);
++    expect((calls[2].arguments as Map)['startTicket'], 73);
++  });
++
+   test('late logs cannot overwrite a newer running event', () async {
+     bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.starting));
+     await flush();
+@@ -74,4 +140,118 @@ void main() {
+     await flush();
+     expect(container.read(localRuntimeProvider).loaded, isTrue);
+   });
++
++  test('restart does not start until stop completion is observed', () async {
++    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
++    await flush();
++
++    final restarting = EngineControl.restart(container, stopTimeout: const Duration(seconds: 1));
++    await flush();
++    expect(bridge.starts, 0);
++
++    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
++    bridge.stopResult.complete();
++    await restarting;
++    expect(bridge.starts, 1);
++  });
++
++  test('restart timeout fails without starting', () async {
++    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
++    await flush();
++
++    await expectLater(
++      EngineControl.restart(container, stopTimeout: const Duration(milliseconds: 10)),
++      throwsA(isA<TimeoutException>()),
++    );
++    expect(bridge.starts, 0);
++  });
++
++  test('an unconfirmed stop failure prevents the next start', () async {
++    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
++    await flush();
++    bridge.stopResult.completeError(StateError('runtime stop or root cleanup is unconfirmed'));
++
++    await expectLater(
++      EngineControl.restart(container, stopTimeout: const Duration(seconds: 1)),
++      throwsA(isA<StateError>().having((error) => error.message, 'message', contains('root cleanup is unconfirmed'))),
++    );
++    expect(bridge.starts, 0);
++  });
++
++  test('restart completes only after the new run is ready', () async {
++    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
++    bridge.deferReady = true;
++    await flush();
++
++    final restarting = EngineControl.restart(container, stopTimeout: const Duration(seconds: 1));
++    var completed = false;
++    unawaited(restarting.then((_) => completed = true));
++    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
++    bridge.stopResult.complete();
++    await flush();
++    expect(bridge.starts, 1);
++    expect(completed, isFalse);
++
++    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.running)));
++    await restarting;
++  });
++
++  test('restart reports a new run failure', () async {
++    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.running));
++    bridge.deferReady = true;
++    await flush();
++
++    final restarting = EngineControl.restart(container, stopTimeout: const Duration(seconds: 1));
++    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.installed)));
++    bridge.stopResult.complete();
++    await flush();
++    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.starting)));
++    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.error, error: 'root startup failed')));
++    await expectLater(
++      restarting,
++      throwsA(isA<StateError>().having((error) => error.message, 'message', contains('root startup failed'))),
++    );
++  });
++
++  test('cancel after start acceptance stops that owner before a later start', () async {
++    bridge.initialStatus.complete(const RuntimeStatus(phase: RuntimePhase.installed));
++    bridge.deferReady = true;
++    await flush();
++
++    final cancellation = Completer<void>();
++    final restarting = EngineControl.restart(container, cancelRequested: cancellation.future, isCurrent: () => true);
++    await flush();
++    expect(bridge.starts, 1);
++
++    var completed = false;
++    unawaited(
++      restarting.then<void>(
++        (_) {
++          completed = true;
++        },
++        onError: (Object error, StackTrace stack) {
++          completed = true;
++        },
++      ),
++    );
++    cancellation.complete();
++    await flush();
++    expect(bridge.ownedStopTickets, [1]);
++    expect(completed, isFalse);
++
++    bridge.stream.add(const RuntimeStatusEvent(RuntimeStatus(phase: RuntimePhase.running)));
++    await flush();
++    expect(completed, isFalse);
++
++    bridge.stopOwnedResult.complete();
++    await expectLater(
++      restarting,
++      throwsA(isA<StateError>().having((error) => error.message, 'message', contains('cancelled'))),
++    );
++
++    bridge.deferReady = false;
++    await EngineControl.restart(container, isCurrent: () => true);
++    expect(bridge.starts, 2);
++    expect(bridge.ownedStopTickets, [1]);
++  });
+ }
+diff --git a/app/test/safe_mode/support.dart b/app/test/safe_mode/support.dart
+index 811ad391..b421413d 100644
+--- a/app/test/safe_mode/support.dart
++++ b/app/test/safe_mode/support.dart
+@@ -22,9 +22,23 @@ class RecordingRuntime extends LocalRuntimeController {
+   @override
+   Future<void> start() async => starts.add('start');
+ 
++  @override
++  Future<int> startOwned() async {
++    starts.add('start');
++    state = state.copyWith(status: const RuntimeStatus(phase: RuntimePhase.running));
++    return starts.length;
++  }
++
+   @override
+   Future<void> startIn(EngineMode mode) async => starts.add(mode.name);
+ 
++  @override
++  Future<int> startInOwned(EngineMode mode) async {
++    starts.add(mode.name);
++    state = state.copyWith(status: const RuntimeStatus(phase: RuntimePhase.running));
++    return starts.length;
++  }
++
+   @override
+   Future<void> stop() async {
+     stops++;
+diff --git a/app/test/state/engine_control_test.dart b/app/test/state/engine_control_test.dart
+index 176c04e0..78fb068b 100644
+--- a/app/test/state/engine_control_test.dart
++++ b/app/test/state/engine_control_test.dart
+@@ -27,6 +27,18 @@ class _Runtime extends RecordingRuntime {
+     calls.add(mode.name);
+     await super.startIn(mode);
+   }
++
++  @override
++  Future<int> startOwned() async {
++    calls.add('start');
++    return super.startOwned();
++  }
++
++  @override
++  Future<int> startInOwned(EngineMode mode) async {
++    calls.add(mode.name);
++    return super.startInOwned(mode);
++  }
+ }
+ 
+ class _Bridge extends FakeBridge {
+diff --git a/docs/architecture.md b/docs/architecture.md
+index c4bf63dc..6bba2991 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -47,8 +47,8 @@ MethodChannel `dsh/runtime`：
+ |---|---|---|
+ | `getStatus` | — | `RuntimeStatus` map（见下） |
+ | `install` | — | `null`；进度经事件流推送；已安装且版本一致时立即完成 |
+-| `start` | `{env: Map<String,String>}`（如 `DEEPSEEK_API_KEY`） | `null`；启动前台服务与进程 |
+-| `stop` | — | `null` |
++| `start` | `{env: Map<String,String>}`（如 `DEEPSEEK_API_KEY`） | `null` 表示启动请求已接受；当前阶段不允许启动时抛出 `start_busy` |
++| `stop` | — | 进程退出且 Root 构建的 root 清理确认后返回 `null`；未确认时抛出 `stop_failed` |
+ | `getLogs` | `{lines: int}` | `List<String>` |
+ | `getLogSnapshot` | `{lines: int}`（默认 300，最多 2000） | `{entries: [LogEntry], throughSeq: int}`：内存里最后几行，`throughSeq` 是同一时刻已接收的最大序号 |
+ | `reset` | — | `null`；删除已解压运行时（保留 `/root` 用户数据需另行确认） |

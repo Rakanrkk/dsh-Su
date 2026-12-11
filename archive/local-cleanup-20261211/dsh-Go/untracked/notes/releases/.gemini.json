@@ -1,0 +1,33 @@
+{
+  "requested_model": "moerouter/gemini-4-argon",
+  "served_model": "moerouter/gemini-4-argon",
+  "endpoint": "/v1/chat/completions",
+  "finish_reason": "stop",
+  "usage": {
+    "prompt_tokens": 533,
+    "completion_tokens": 679,
+    "total_tokens": 1212,
+    "billing_usage": {
+      "source": "gemini_chat",
+      "gemini_usage_metadata": {
+        "promptTokenCount": 533,
+        "candidatesTokenCount": 679,
+        "totalTokenCount": 1212,
+        "thoughtsTokenCount": 0
+      }
+    }
+  },
+  "files": [
+    "1.2.0-dev.1.gemini-core.md",
+    "1.2.0-dev.1.gemini-core-plus.md"
+  ],
+  "facts_basis": "1.2.0-dev.1 core verified facts per task payload; plus version conditional on later verification of basic phone actions and built-in terminal/files",
+  "integrated_release_bodies": {
+    "files": [
+      "1.2.0-dev.1.release-core.md",
+      "1.2.0-dev.1.release-core-plus.md"
+    ],
+    "source": "mechanically condensed from Gemini core and core-plus drafts; not verbatim Gemini output",
+    "model_call": "no new model call"
+  }
+}

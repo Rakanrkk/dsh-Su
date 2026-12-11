@@ -1,0 +1,162 @@
+No	Path	Test name	Class	Owner	Status	Evidence
+1	app/test/chat/run_info_golden_test.dart	goldens (dark) step detail: a command that waited for approval	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+2	app/test/chat/run_info_golden_test.dart	goldens (dark) step detail: a model request	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+3	app/test/chat/run_info_golden_test.dart	goldens (light) step detail: a command that waited for approval	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+4	app/test/chat/run_info_golden_test.dart	goldens (light) step detail: a model request	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+5	app/test/chat/activity_strip_golden_test.dart	goldens (dark) states	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+6	app/test/chat/activity_strip_golden_test.dart	goldens (light) states	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+7	app/test/chat/header_schedule_golden_test.dart	goldens (dark) the pill with its clock at 1, 1.3 and 2	other	ci_fixture_failures65	pending assigned owner	MissingPluginException(No implementation found for method listen on channel dsh/runtime/events)
+8	app/test/chat/header_schedule_golden_test.dart	goldens (dark) one task: its sheet	other	ci_fixture_failures65	pending assigned owner	MissingPluginException(No implementation found for method listen on channel dsh/runtime/events)
+9	app/test/chat/header_schedule_golden_test.dart	goldens (dark) several tasks: the list	other	ci_fixture_failures65	pending assigned owner	MissingPluginException(No implementation found for method listen on channel dsh/runtime/events)
+10	app/test/chat/header_schedule_golden_test.dart	goldens (light) the pill with its clock at 1, 1.3 and 2	other	ci_fixture_failures65	pending assigned owner	MissingPluginException(No implementation found for method listen on channel dsh/runtime/events)
+11	app/test/chat/header_schedule_golden_test.dart	goldens (light) one task: its sheet	other	ci_fixture_failures65	pending assigned owner	MissingPluginException(No implementation found for method listen on channel dsh/runtime/events)
+12	app/test/chat/header_schedule_golden_test.dart	goldens (light) several tasks: the list	other	ci_fixture_failures65	pending assigned owner	MissingPluginException(No implementation found for method listen on channel dsh/runtime/events)
+13	app/test/pets/overlay/overlay_settings_tile_test.dart	refused: back off, 「未授权」, then the restricted-settings guide	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextContainingWidgetFinder:<Found 0 widgets with text containing 先去「悬浮窗」设置里点一次 DSH Go
+14	app/test/star/star_prompt_test.dart	the record the first line tells the real time: half an hour, then whole hours	brand	ci_brand_assertions65	pending assigned owner	Expected: '本鱼已经在 DSH Go 里陪你半个小时啦⁠~' | Actual: '本鱼已经在 dsh-Su 里陪你半个小时啦⁠~'
+15	app/test/star/star_prompt_test.dart	time in front 29 minutes: nothing; at 30 it comes up	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "本鱼已经在 DSH Go 里陪你半个小时啦⁠~": []>
+16	app/test/star/star_prompt_test.dart	the answers 下次再说: once more after five more hours, with the real hours; back is the same, and that is all	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "本鱼已经在 DSH Go 里陪你 5 个小时啦⁠~": []>
+17	app/test/star/star_prompt_test.dart	设置 › 关于 DSH Go 给 DSH Go 点个 star opens GitHub and ends the prompt	brand	ci_brand_assertions65	pending assigned owner	Bad state: No element
+18	app/test/star/star_prompt_test.dart	the dialog English at 360 wide, 1.3x text	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "I’ve kept you company in DSH Go for 6 hours
+19	app/test/star/star_prompt_test.dart	goldens the dialog (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+20	app/test/star/star_prompt_test.dart	goldens the dialog (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+21	app/test/account/account_golden_test.dart	connect_waiting (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+22	app/test/account/account_golden_test.dart	connect_waiting (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+23	app/test/account/account_golden_test.dart	connect_returned (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+24	app/test/account/account_golden_test.dart	connect_returned (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+25	app/test/account/account_golden_test.dart	account_signing_in (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+26	app/test/account/account_golden_test.dart	account_signing_in (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+27	app/test/media/media_market_test.dart	an old app reaches the detail with a disabled install action	other	ci_fixture_failures65	pending assigned owner	Bad state: No element
+28	app/test/system_entry/launcher_icon_geometry_test.dart	[test file load]	other	ci_fixture_failures65	pending assigned owner	Failed to load "/home/runner/work/dsh-Su/dsh-Su/app/test/system_entry/launcher_icon_geometry_test.dart": Null check operator used on a null value
+29	app/test/share_code/share_code_sheets_test.dart	分享插件: copy the landing link, QR, share text; a link always fits, so no file	brand	ci_brand_assertions65	pending assigned owner	Expected: contains '「读书笔记」· DSH Go 插件' | Actual: '「读书笔记」· dsh-Su 插件\n'
+30	app/test/share_code/share_code_golden_test.dart	share_profile_preview (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+31	app/test/share_code/share_code_golden_test.dart	share_profile_file (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+32	app/test/share_code/share_code_golden_test.dart	share_profile_preview (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+33	app/test/share_code/share_code_golden_test.dart	share_profile_file (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+34	app/test/providers/providers_golden_test.dart	providers_list (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+35	app/test/providers/providers_golden_test.dart	providers_list (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+36	app/test/providers/providers_golden_test.dart	providers_list_empty (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+37	app/test/providers/providers_golden_test.dart	providers_list_empty (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+38	app/test/onboarding/parallel_setup_test.dart	本机: set up while it unpacks after 外观, what DSH Go should do: step 3 of 4, beside the unpack, kept on a relaunch	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "想让 DSH Go 帮你做哪些事": []>
+39	app/test/onboarding/local_optional_golden_test.dart	engine_missing (en)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+40	app/test/remote/relay_backend_test.dart	failure mapping a protocol or version mismatch stops with what to update	brand	ci_brand_assertions65	pending assigned owner	Expected: '版本不匹配，请更新 DSH Go 和主机上的远程插件' | Actual: '版本不匹配，请更新 dsh-Su 和主机上的远程插件'
+41	app/test/remote/relay_backend_test.dart	RelayHostLink a version mismatch fails at once; a network change leaves it, 重试 tries again	brand	ci_brand_assertions65	pending assigned owner	Expected: '版本不匹配，请更新 DSH Go 和主机上的远程插件' | Actual: '版本不匹配，请更新 dsh-Su 和主机上的远程插件'
+42	app/test/usage/usage_upgrade_notice_test.dart	the toast (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+43	app/test/usage/usage_upgrade_notice_test.dart	the toast (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+44	app/test/settings/direct_engine_settings_test.dart	old runtime cannot enable but an already enabled preference can be turned off	other	ci_fixture_failures65	pending assigned owner	Bad state: No element
+45	app/test/settings/settings_ia_golden_test.dart	settings_hub_full (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+46	app/test/settings/settings_ia_golden_test.dart	settings_hub_full (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+47	app/test/settings/settings_ia_golden_test.dart	about (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+48	app/test/settings/settings_ia_golden_test.dart	about (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+49	app/test/settings/settings_ia_golden_test.dart	privacy (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+50	app/test/settings/settings_ia_golden_test.dart	privacy (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+51	app/test/settings/icon_shortcut_sheet_test.dart	sheet golden (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+52	app/test/settings/icon_shortcut_sheet_test.dart	sheet golden (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+53	app/test/update/root_update_config_sources_test.dart	every GitHub API, release and asset URL uses the fork	other	ci_root_update_source65	pending assigned owner	Expected: 'Rakanrkk/dsh-Su' | Actual: 'ccch1mneyyy/dsh-go'
+54	app/test/update/update_golden_test.dart	update_sheet (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+55	app/test/update/update_golden_test.dart	update_sheet (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+56	app/test/update/update_golden_test.dart	update_sheet_star (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+57	app/test/update/update_golden_test.dart	update_sheet_star (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+58	app/test/update/update_golden_test.dart	update_sheet_downloading (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+59	app/test/update/update_golden_test.dart	update_sheet_downloading (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+60	app/test/update/update_golden_test.dart	update_sheet_signature (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+61	app/test/update/update_golden_test.dart	update_sheet_signature (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+62	app/test/update/update_golden_test.dart	设置 marks 关于 DSH Go; the rows are on that page	brand	ci_brand_assertions65	pending assigned owner	Bad state: No element
+63	app/test/phone/phone_golden_test.dart	phone_main (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+64	app/test/phone/phone_golden_test.dart	phone_main (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+65	app/test/phone/phone_golden_test.dart	a11y_restore (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+66	app/test/phone/phone_golden_test.dart	a11y_restore (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+67	app/test/phone/phone_golden_test.dart	phone_confirm_mode (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+68	app/test/phone/phone_unlock_test.dart	the page all three off by default, with the 不碰 list next door	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "DSH Go 自身": []>
+69	app/test/phone/phone_golden_test.dart	phone_confirm_mode (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+70	app/test/phone/phone_unlock_test.dart	the page on: the confirmation page; a tap or a short press does nothing, 1.5 s does	brand	ci_brand_assertions65	pending assigned owner	Expected: at least one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "由此造成的账号、资金、数据或设备损失由你自行承担，DSH Go
+71	app/test/phone/phone_unlock_test.dart	手机操控 确认方式 says what stays with you, and where each is changed	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _DescendantWidgetFinder:<Found 0 widgets with text "DSH Go 自身" descending from widgets
+72	app/test/phone/phone_golden_test.dart	phone_unlocks (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+73	app/test/phone/phone_golden_test.dart	phone_unlocks (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+74	app/test/phone/phone_golden_test.dart	phone_unlocks_on (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+75	app/test/phone/phone_golden_test.dart	phone_unlocks_on (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+76	app/test/phone/phone_golden_test.dart	phone_unlock_confirm (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+77	app/test/phone/phone_golden_test.dart	phone_unlock_confirm (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+78	app/test/phone/phone_golden_test.dart	phone_unlock_confirm_full (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+79	app/test/phone/phone_golden_test.dart	phone_unlock_confirm_full (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+80	app/test/phone/phone_golden_test.dart	en_phone_unlocks (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+81	app/test/phone/phone_golden_test.dart	en_phone_unlock_confirm_full (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+82	app/test/phone/phone_golden_test.dart	en_phone_unlocks (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+83	app/test/phone/phone_golden_test.dart	en_phone_unlock_confirm_full (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+84	app/test/phone/phone_golden_test.dart	phone_unlock_holding (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+85	app/test/phone/phone_golden_test.dart	phone_unlock_holding (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+86	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_in_use_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+87	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_in_use_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+88	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_in_use_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+89	app/test/phone/phone_floating_bar_test.dart	rows one group, three rows, in this order; defaults: 70 %, auto off, return on	brand	ci_brand_assertions65	pending assigned owner	The finder "Found 0 widgets with text "完成后返回 DSH Go": []" (used in a call to "getTopLeft()") could
+90	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_in_use_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+91	app/test/phone/phone_floating_bar_test.dart	changes the slider moves in 5 % steps down to 30 %, each step sent at once	brand	ci_brand_assertions65	pending assigned owner	Bad state: No element
+92	app/test/phone/phone_floating_bar_test.dart	changes 闲置时自动收起: the row or the switch toggles it on the native side	brand	ci_brand_assertions65	pending assigned owner	Bad state: No element
+93	app/test/phone/dnd_mode_golden_test.dart	en_dnd_sui_in_use_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+94	app/test/phone/phone_floating_bar_test.dart	changes 完成后返回 DSH Go: toggled and kept in the app	brand	ci_brand_assertions65	pending assigned owner	Bad state: No element
+95	app/test/phone/phone_floating_bar_test.dart	changes without the native side a change still shows for this run	brand	ci_brand_assertions65	pending assigned owner	Bad state: No element
+96	app/test/phone/dnd_mode_golden_test.dart	en_dnd_sui_in_use_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+97	app/test/phone/phone_floating_bar_test.dart	semantics the slider reads its name and percent; switches read their state	brand	ci_brand_assertions65	pending assigned owner	Bad state: Finder returned no matching elements.
+98	app/test/phone/phone_floating_bar_test.dart	golden phone_floating_bar (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+99	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_grant_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+100	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_grant_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+101	app/test/phone/phone_floating_bar_test.dart	golden phone_floating_bar (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+102	app/test/phone/phone_floating_bar_test.dart	golden en_phone_floating_bar (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+103	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_grant_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+104	app/test/phone/dnd_mode_golden_test.dart	dnd_sui_grant_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+105	app/test/phone/phone_floating_bar_test.dart	golden en_phone_floating_bar (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+106	app/test/phone/dnd_mode_golden_test.dart	dnd_root_lost_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+107	app/test/phone/dnd_mode_golden_test.dart	dnd_root_lost_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+108	app/test/phone/dnd_mode_golden_test.dart	dnd_root_lost_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+109	app/test/phone/dnd_mode_golden_test.dart	dnd_root_lost_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+110	app/test/phone/dnd_mode_golden_test.dart	dnd_root_waiting_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+111	app/test/phone/dnd_mode_golden_test.dart	dnd_root_waiting_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+112	app/test/phone/dnd_mode_golden_test.dart	dnd_root_notice_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+113	app/test/phone/dnd_mode_golden_test.dart	dnd_root_notice_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+114	app/test/phone/dnd_mode_golden_test.dart	dnd_keep_root_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+115	app/test/phone/dnd_mode_golden_test.dart	dnd_keep_root_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+116	app/test/phone/dnd_mode_golden_test.dart	dnd_keep_root_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+117	app/test/phone/dnd_mode_golden_test.dart	dnd_keep_root_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+118	app/test/phone/dnd_mode_golden_test.dart	en_dnd_keep_root_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+119	app/test/phone/dnd_mode_golden_test.dart	en_dnd_keep_root_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+120	app/test/phone/phone_pages_test.dart	不打扰模式 Shizuku: install link, grant, enable, turn off	brand	ci_brand_assertions65	pending assigned owner	The finder "Found 0 widgets with text "授权给 DSH Go": []" (used in a call to "tap()") could not find
+121	app/test/phone/phone_pages_test.dart	不打扰模式 Sui can grant and enable without the Shizuku manager	brand	ci_brand_assertions65	pending assigned owner	The finder "Found 0 widgets with text "授权给 DSH Go": []" (used in a call to "tap()") could not find
+122	app/test/phone/dnd_mode_golden_test.dart	dnd_keep_sui_failed_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+123	app/test/phone/dnd_mode_golden_test.dart	dnd_keep_sui_failed_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+124	app/test/phone/dnd_mode_golden_test.dart	a11y_restore_root_320_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+125	app/test/phone/dnd_mode_golden_test.dart	a11y_restore_root_320_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+126	app/test/phone/dnd_mode_golden_test.dart	a11y_restore_offer_root_dark	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+127	app/test/phone/dnd_mode_golden_test.dart	a11y_restore_offer_root_light	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+128	app/test/phone/dnd_channels_test.dart	Sui answering the Shizuku interface: Shizuku says so, Sui asks through its own dialog	brand	ci_brand_assertions65	pending assigned owner	The finder "Found 0 widgets with text "授权给 DSH Go": []" (used in a call to "tap()") could not find
+129	app/test/access/access_golden_test.dart	access_pick (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+130	app/test/access/access_golden_test.dart	access_pick (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+131	app/test/access/access_golden_test.dart	access_pick (en)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+132	app/test/access/access_golden_test.dart	access_pick_voice_metered (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+133	app/test/access/phone_mode_golden_test.dart	phone_mode (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+134	app/test/access/phone_mode_golden_test.dart	phone_mode_auto (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+135	app/test/access/phone_mode_golden_test.dart	en_phone_mode_auto (dark)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+136	app/test/access/phone_mode_golden_test.dart	phone_mode (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+137	app/test/access/phone_mode_golden_test.dart	phone_mode_auto (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+138	app/test/access/phone_mode_golden_test.dart	en_phone_mode_auto (light)	golden	golden-A	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+139	app/test/access/phone_mode_test.dart	the pick 全程自动 says what stays with you, and is confirmed by name	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "系统设置和权限页面、密码和验证码、DSH Go 自身仍由你来操作；银行、支付类 App
+140	app/test/common/ask_ai_test.dart	what the composer gets a remote host that takes files: the matching guide page rides along	brand	ci_brand_assertions65	pending assigned owner	Expected: '关于 DSH Go App：手机操控是怎么工作的？有什么风险？\n' | Actual: '关于 dsh-Su App：手机操控是怎么工作的？有什么风险？\n'
+141	app/test/common/ask_ai_test.dart	what the composer gets a host without files, or a page that cannot be read: the question and a note	brand	ci_brand_assertions65	pending assigned owner	Expected: a string starting with '关于 DSH Go App：' | Actual: '关于 dsh-Su App：怎么连接自己的电脑或服务器？和用本机有什么不同？'
+142	app/test/common/ask_ai_test.dart	the bar key closes the page and queues the question with the guide page for an SSH host	brand	ci_brand_assertions65	pending assigned owner	Expected: a string starting with '关于 DSH Go App：怎么连接自己的电脑或服务器？' | Actual: '关于 dsh-Su App：怎么连接自己的电脑或服务器？和用本机有什么不同？\n'
+143	app/test/common/ask_ai_test.dart	设置 关于 › 使用帮助 asks the overview question	brand	ci_brand_assertions65	pending assigned owner	Expected: '/dsh-go-guide DSH Go 能做什么？我该从哪里开始？' | Actual: '/dsh-go-guide dsh-Su 能做什么？我该从哪里开始？'
+144	app/test/drawer/drawer_golden_test.dart	drawer_g9_folder_editor (dark)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+145	app/test/drawer/drawer_golden_test.dart	drawer_g9_folder_editor (light)	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+146	app/test/share/share_panel_test.dart	golden: 文件	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+147	app/test/share/share_panel_test.dart	文件: a DSH Go file, a web page, Markdown; 预览 opens the replay	brand	ci_brand_assertions65	pending assigned owner	Expected: exactly one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "在 DSH Go 里回放、接着聊": []>
+148	app/test/share/share_panel_test.dart	1.3× text at 390 wide: every page fits, no label cut	brand	ci_brand_assertions65	pending assigned owner	Expected: at least one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "在 DSH Go 里回放、接着聊": []>
+149	app/test/share/share_panel_test.dart	2.0× text at 320 wide: every page fits, no label cut	brand	ci_brand_assertions65	pending assigned owner	Expected: at least one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "在 DSH Go 里回放、接着聊": []>
+150	app/test/share/share_panel_test.dart	1.3× text at 320 wide: every page fits, no label cut	brand	ci_brand_assertions65	pending assigned owner	Expected: at least one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "在 DSH Go 里回放、接着聊": []>
+151	app/test/plugins/market_official_golden_test.dart	official market sections dark	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+152	app/test/plugins/market_official_golden_test.dart	official detail dark	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+153	app/test/plugins/market_official_golden_test.dart	official market sections light	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+154	app/test/plugins/market_official_golden_test.dart	official detail light	golden	golden-B	pending assigned owner	LocalFileComparator.compare: golden image mismatch
+155	app/test/plugins/market_official_test.dart	market page three sections; cards carry the section and the risk	brand	ci_brand_assertions65	pending assigned owner	Expected: at least one matching candidate | Actual: _AncestorWidgetFinder:<Found 0 widgets with type "Semantics" that are ancestors of widgets
+156	app/test/plugins/market_official_test.dart	market page searching hides an official section with nothing to show	brand	ci_brand_assertions65	pending assigned owner	Expected: at least one matching candidate | Actual: _TextWidgetFinder:<Found 0 widgets with text "适配 DSH Go": []>
+157	app/test/plugins/market_official_test.dart	market page an app older than minApp shows the plugin but no install	other	ci_brand_assertions65	pending assigned owner	Bad state: No element
+158	app/test/plugins/plugins_golden_test.dart	goldens (dark) market	golden	completed prior stage	updated locally; targeted 8/8 pass	LocalFileComparator.compare: golden image mismatch
+159	app/test/plugins/plugins_golden_test.dart	goldens (dark) detail sheet	golden	completed prior stage	updated locally; targeted 8/8 pass	LocalFileComparator.compare: golden image mismatch
+160	app/test/plugins/plugins_golden_test.dart	goldens (light) market	golden	completed prior stage	updated locally; targeted 8/8 pass	LocalFileComparator.compare: golden image mismatch
+161	app/test/plugins/plugins_golden_test.dart	goldens (light) detail sheet	golden	completed prior stage	updated locally; targeted 8/8 pass	LocalFileComparator.compare: golden image mismatch

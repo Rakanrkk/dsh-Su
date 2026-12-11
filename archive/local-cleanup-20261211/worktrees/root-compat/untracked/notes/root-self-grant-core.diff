@@ -1,0 +1,143 @@
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt
+index 31fa56b..088221d 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedDisplayCore.kt
+@@ -102,6 +102,12 @@ class PrivilegedDisplayCore(private val context: Context) {
+                 response.putBoolean(Proto.OK, true)
+                 return response
+             }
++            if (op == Proto.OP_GRANT_SELF) {
++                val failed = grantSelf(request.getInt(Proto.USER))
++                if (failed.isNotEmpty()) response.putStringArrayList(Proto.FAILED_PERMISSIONS, failed)
++                response.putBoolean(Proto.OK, true)
++                return response
++            }
+             synchronized(lock) { dispatch(op, request, response) }
+             if (!response.containsKey(Proto.ERROR)) response.putBoolean(Proto.OK, true)
+         } catch (e: Throwable) {
+@@ -718,19 +724,39 @@ class PrivilegedDisplayCore(private val context: Context) {
+     }
+ 
+     /**
+-     * `pm grant` of WRITE_SECURE_SETTINGS to this app, through the binder `pm` itself uses:
++     * `pm grant` to this app, through the binder `pm` itself uses:
+      * IPackageManager up to Android 10, IPermissionManager from 11 (Android 15 added a device id
+      * before the user). Fixed permission, fixed package.
+      */
+     @SuppressLint("PrivateApi")
+     private fun grantSecureSettings(userId: Int) {
++        grantRuntimePermission(SecureSettingsGrant.PERMISSION, userId)
++    }
++
++    private fun grantSelf(userId: Int): ArrayList<String> {
++        val failed = ArrayList<String>()
++        for (permission in selfPermissions(Build.VERSION.SDK_INT)) {
++            try {
++                grantRuntimePermission(permission, userId)
++            } catch (e: InvocationTargetException) {
++                val target = e.targetException
++                if (isExpectedPermissionRejection(target)) failed.add(permission) else throw target
++            }
++        }
++        return failed
++    }
++
++    private fun isExpectedPermissionRejection(e: Throwable): Boolean =
++        e is SecurityException || e.message?.contains("not a changeable permission type", ignoreCase = true) == true
++
++    @SuppressLint("PrivateApi")
++    private fun grantRuntimePermission(permission: String, userId: Int) {
+         val (service, type) = if (Build.VERSION.SDK_INT >= 30) "permissionmgr" to "android.permission.IPermissionManager"
+             else "package" to "android.content.pm.IPackageManager"
+         val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+             .invoke(null, service) as IBinder
+         val manager = Class.forName("$type\$Stub").getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+         val grant = manager.javaClass.methods.first { it.name == "grantRuntimePermission" }
+-        val permission = SecureSettingsGrant.PERMISSION
+         val args = when {
+             grant.parameterTypes.size == 3 -> arrayOf<Any>(Proto.APP_PACKAGE, permission, userId)
+             // VirtualDeviceManager.PERSISTENT_DEVICE_ID_DEFAULT, or Context.DEVICE_ID_DEFAULT.
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt
+index 9039754..29ee0dc 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/PrivilegedProtocol.kt
+@@ -1,6 +1,7 @@
+ // Portions derived from Phase (https://github.com/CikeSeven/phase), used with the author's permission. See THIRD_PARTY_NOTICES.md.
+ package io.github.ccch1mneyyy.dsh_app.phone.background
+ 
++import android.Manifest
+ import android.os.Bundle
+ import android.os.Parcel
+ import io.github.ccch1mneyyy.dsh_app.BuildConfig
+@@ -50,6 +51,7 @@ object Proto {
+     const val OP_RELEASE = "release"
+     const val OP_DESTROY = "destroy"
+     const val OP_GATE = "gate"
++    const val OP_GRANT_SELF = "grantSelf"
+ 
+     /** 自动恢复无障碍: grants [APP_PACKAGE] WRITE_SECURE_SETTINGS in [USER]; nothing else is grantable. */
+     const val OP_GRANT_SECURE_SETTINGS = "grantSecureSettings"
+@@ -65,6 +67,7 @@ object Proto {
+     // response keys
+     const val OK = "ok"
+     const val ERROR = "error"
++    const val FAILED_PERMISSIONS = "failedPermissions"
+     const val DISPLAY_ID = "displayId"
+     const val UID = "uid"
+     const val SECURE = "secure"
+@@ -97,6 +100,19 @@ object Proto {
+     const val FLAG_FOCUSED = 1 shl 7
+ }
+ 
++/** The fixed set grantSelf may request; the privileged side grants it to [Proto.APP_PACKAGE] only. */
++fun selfPermissions(sdkInt: Int): List<String> {
++    val permissions = mutableListOf(
++        SecureSettingsGrant.PERMISSION,
++        Manifest.permission.READ_EXTERNAL_STORAGE,
++        Manifest.permission.WRITE_EXTERNAL_STORAGE,
++        Manifest.permission.RECORD_AUDIO,
++        Manifest.permission.SYSTEM_ALERT_WINDOW,
++    )
++    if (sdkInt >= 33) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
++    return permissions
++}
++
+ /** Stable reason codes → one short Chinese sentence for the model (after Phase's set). */
+ object Reasons {
+     fun of(code: String?, detail: String?): String = withDetail(of(code), detail)
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/SelfGrantsTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/SelfGrantsTest.kt
+new file mode 100644
+index 0000000..1a2573a
+--- /dev/null
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/SelfGrantsTest.kt
+@@ -0,0 +1,30 @@
++package io.github.ccch1mneyyy.dsh_app.phone.background
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class SelfGrantsTest {
++    private val base = listOf(
++        "android.permission.WRITE_SECURE_SETTINGS",
++        "android.permission.READ_EXTERNAL_STORAGE",
++        "android.permission.WRITE_EXTERNAL_STORAGE",
++        "android.permission.RECORD_AUDIO",
++        "android.permission.SYSTEM_ALERT_WINDOW",
++    )
++
++    @Test fun sdk26KeepsTheFixedFivePermissions() {
++        assertEquals(base, selfPermissions(26))
++    }
++
++    @Test fun sdk28KeepsTheFixedFivePermissions() {
++        assertEquals(base, selfPermissions(28))
++    }
++
++    @Test fun sdk32KeepsTheFixedFivePermissions() {
++        assertEquals(base, selfPermissions(32))
++    }
++
++    @Test fun sdk33AddsNotificationsLast() {
++        assertEquals(base + "android.permission.POST_NOTIFICATIONS", selfPermissions(33))
++    }
++}

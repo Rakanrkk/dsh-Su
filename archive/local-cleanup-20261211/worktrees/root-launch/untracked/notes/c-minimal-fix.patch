@@ -1,0 +1,32 @@
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshProcessRootIntegration.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshProcessRootIntegration.kt
+@@ -97,20 +97,24 @@
+    /** Control channel stop: frame, then EOF. No signal is sent by the App. */
+    fun stopControl() {
+        stopping = true
+        // An immediate stop must not close the pipe before the launch frame:
+        // wait for the frame writer, but do not hang forever on a dead hello.
++        // After the timeout the stop request is real: fall through and, under
++        // stdinLock, close the pipe so a late frame writer fails instead of
++        // silently winning the race and leaving stop forever lost.
+        var waited = 0L
+        while (frameWrittenLatch.count > 0L && waited < START_TIMEOUT_SECONDS * 1000L) {
+            Thread.sleep(5); waited += 5
+        }
+        try {
+            synchronized(stdinLock) {
+-                if (!frameWritten) return
+-                val stdin: OutputStream = process.outputStream
+-                stdin.write("stop\n".toByteArray(Charsets.UTF_8))
+-                stdin.flush()
+-                process.outputStream.close()
++                val stdin: OutputStream = process.outputStream
++                if (frameWritten) {
++                    stdin.write("stop\n".toByteArray(Charsets.UTF_8))
++                    stdin.flush()
++                }
++                process.outputStream.close()
+            }
+        } catch (_: Exception) {
+        }
+    }

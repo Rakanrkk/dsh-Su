@@ -1,0 +1,13 @@
+# CI 41680034103 failure index
+
+Source: `Rakanrkk/dsh-Su` workflow `CI`, Flutter job `126071202285`, run `41680034103`. GitHub reports `headBranch=main`, `headSha=2540d7fbd76808f7860b275984c93cba1ed31273`, conclusion `failure`; job totals are 8,754 passed, 161 failed, 290 skipped. This is the historical run, not a current-head CI result. At index capture, the primary checkout was at `b772b9a20d98a0ab3aeea31c4ccdf21b98a4036d`; both golden worktrees were clean, detached at `51e752eb227ec307816d696e315e88a57dc88672`.
+
+`failure-index.tsv` contains one row per failed test/load group: original order, repository path, exact test title, classification, responsible owner, status, and concise CI evidence. Totals: 116 golden comparator failures, 34 old-brand expectation failures, 11 other failures. Four `plugins_golden_test.dart` image cases were updated in the prior stage and the exact target command reported 8/8 passing, so the remaining count is 112 golden + 34 brand + 11 other = 157.
+
+Golden ownership is PNG-only. Shard A owns 56 failures in `app/test/phone/dnd_mode_golden_test.dart` (30), `app/test/phone/phone_golden_test.dart` (20), and `app/test/access/phone_mode_golden_test.dart` (6). Shard B owns the other 56 remaining golden cases. The four prior plugin targets are marked `completed prior stage` and are excluded from A/B counts.
+
+Source-test ownership: `ci_brand_assertions65` owns 34 old-brand cases plus the separate `market_official_test.dart` no-element failure; `ci_fixture_failures65` owns the six `header_schedule_golden_test.dart` MissingPluginException cases plus media market, direct engine settings, and launcher icon geometry (9 total); `ci_root_update_source65` owns the single root update source mismatch. Mixed files remain split by row class: e.g. phone floating bar has four B-owned golden cases and six brand-owned assertions; market official has four B-owned golden cases and three source-test failures owned by the brand group.
+
+Environment evidence: CI and local Flutter are both 3.47.7 at framework revision `abaf9c523780a608bd46686fd5e53740a07077f8`; local and CI `fonts-noto-cjk-extra` are both `1:20230817+repack1-3`; both use `DSH_TEST_FONT_DIR=/usr/share/fonts/opentype/noto`. The four prior plugin diffs were visually attributed to the changed `适配 dsh-Su` label, including the backdrop-blur region in detail goldens. The other golden mismatches are not individually visually attributed here.
+
+Use exact failing test names from the index when reproducing/updating; keep each worktree's `.dart_tool` independent, reuse warm pub cache, use concurrency 1, and save diff/crop evidence in each shard's task directory. The source log's 5,000-line `B6_DELIVERY_JSON` payload is intentionally excluded from the index.

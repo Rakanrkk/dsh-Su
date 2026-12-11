@@ -1,0 +1,104 @@
+diff --git a/notes/INDEX.md b/notes/INDEX.md
+index 0108cee1..574d4ef7 100644
+--- a/notes/INDEX.md
++++ b/notes/INDEX.md
+@@ -1,3 +1,7 @@
+ # 开发入口
+ 
++- [WSL ADB 服务](adb-service-recovery.md)：mirrored networking 的 127.0.0.1 路由现象与 Unix socket 绕行。
+ - [镜像损坏取证](lab-image-corruption.md)：宿主 fd 输出重定向覆写镜像的根因、隔离边界、只读元数据 collector 与回归测试。
++- [Magisk candidate 62](lab-magisk-candidate62.md)：5580 VC11031062 的 RootReady、Phone MCP、Android native、DNS/HTTPS 与 Stop 清理证据。
++- [APatch Cuttlefish ARM64](lab-apatch-cf-acceptance.md)：dsh-Su 63/64 在 APatch 11282 与 KernelPatch d09 上的普通 App UID root、Phone MCP、PTY、网络和 Stop 清理记录。
++- [KernelSU candidate 65](lab-kernelsu-candidate65.md)：x86_64 release 本地产物与 ADB/AVD 前置核验；设备验收等待自有 AVD 启动单元确认。
+diff --git a/notes/lab-kernelsu.md b/notes/lab-kernelsu.md
+index 327a7271..1470e5ee 100644
+--- a/notes/lab-kernelsu.md
++++ b/notes/lab-kernelsu.md
+@@ -1,46 +1,59 @@
+ # KernelSU 标准 AVD 实验台
+ 
+-## 状态：通过（2026-11-03）
++## 状态：通过（2026-11-03 10:52 复核）
+ 
+-- AVD：dsh-su-kernelsu-api36，serial `emulator-5582`，Android 16 / API 36，x86_64，kernel `6.6.66-android15-8-gb66429556fb8-ab13070261`，Enforcing。
++- AVD：dsh-su-kernelsu-api36，serial `emulator-5582`，Android 16 / API 36，x86_64，kernel `6.6.66-android15-8-gb66429556fb8-ab13070261`，Enforcing，冷启动（`-no-snapshot-load`）。
+ - `su -v` = `3.3.1:KernelSU`，`su -V` = 32680；`su 0 id -Z` = `u:r:ksu:s0`。
+-- `/proc/modules`：`kernelsu 430080 0 - Live`；`ksu_handle` 符号精确计数 25（awk，不要用 shell 通配 grep）。
+-- `ksud 3.3.1 (uapi: 5)`；`/data/adb/ksu/bin/{busybox,ksud,resetprop}` 完整（busybox 1767048 B）。
+-- 管理器 `me.weishu.kernelsu` v3.3.1，uid 10150。
++- `ksud debug info`：`version: 32680`、`uapi_version: 5`、`lkm: true`、`bundled: true`、`runtime_mode: lkm`、`features: 0x7`。内核/用户态/管理器三方一致 32680。
++- `/proc/modules`：`kernelsu 167936 1 - Live`（官方 tiann v3.3.1 LKM，模块文件 sha256 `c15aadcdd9507bcd3f0ba88f70438f86cfc69317b6e7e63e89f7025710fe276f`）。
++- 管理器 `me.weishu.kernelsu` v3.3.1（32680-5），uid 10150，UI 显示 **Working / Version 32680-5 / LKM**（截图为证），不再是 Not installed。
++- dsh-Su App `io.github.rakanrkk.dsh_su` uid 10151；App UID 直连 su 尚未走通（见「边界」）。
+ 
+-## 关键证据
++## 根因（Next 33355 反复覆盖 32680）
++
++- 模拟器每次启动都用 **AVD 选中输入 `ramdisk.img`** 重新生成 `AVD/initrd`：冷启动后 `initrd` mtime/哈希随启动变化（本次启动后 `9116a586…`，内嵌模块 `c15a…`），并非稳定输入。
++- 之前的修复把官方 LKM 写进了手放的 `AVD/initrd`（09:12 生成），但启动选中的 `ramdisk.img` 仍内嵌旧模块 `50ebef0d…`（vermagic 6.6.127，Next 时期产物）。下次冷启动 emulator 从 `ramdisk.img` 重建 `initrd`，内核侧又回到 version 33355。
++- 结论：改 `AVD/initrd` 无效，必须替换「启动实际选中的输入」。
++
++## 修复（2026-11-03 10:31）
+ 
+-见 `notes/lab-kernelsu-verify-evidence.log`。
++1. 时间戳备份：`/home/rakan/dev/avd/backups/20261103T023145Z-ksu5582-profile/`（config.ini、hardware-qemu.ini、ramdisk.img、initrd、emu-launch-params.txt、avd.ini、ramdisk-kernelsu-patched.img）。
++2. 以 `profiles/kernelsu/ramdisk-kernelsu-patched.img` 的 cpio 为底，替换 `kernelsu.ko` 为 tiann 官方 `lkm-x86_64-android15-6.6_kernelsu.ko`（sha `c15aadc…`），重打包为**固定命名输入** `profiles/kernelsu/initrd-std32680.img`（sha `040848482bd67497901c7dd073812eeb826d66bc3a3aa4f74dcae17478eb59e6`），LZ4 legacy 打包可被 ranchu 内核加载。
++3. `AVD/ramdisk.img` 改为指向该固定输入的 symlink；启动不再传 `-initrd`（`emu-launch-params.txt` 已无 `-qemu -initrd`）。冷启动后 `AVD/initrd` 内嵌模块哈希保持 `c15aadc…`，覆盖链闭合。
++
++## 关键证据
+ 
+-哈希：
++- 目录：`/home/rakan/dev/avd/profiles/kernelsu/evidence/`
++  - `final-verify-20261103T025202Z.log`：全部版本/身份/模块/manager/App UID 输出。
++  - `manager-20261103T025202Z.png`：管理器 Working 截图。
++  - `coldboot-verify-20261103T024923Z.log`：冷启动后输入/生成 initrd 哈希。
++  - `repair-20261103T023145Z.log`：备份与固定输入生成记录。
++- 哈希：
+ 
+ | 产物 | sha256 |
+ | --- | --- |
+-| pristine ramdisk（备份，不动） | `e1e798efba67b02c6813946283d94c6a33e55a30514865e1efe4b9b0c81fbac0` |
+-| AVD `ramdisk.img`（boot 用，经 `ksud boot-patch --ramdisk` 补丁） | `ac310cf8bc1723e058bd4d1dbc445599ac5ce284cc9196dfdf06820f19846998` |
+-| AVD `initrd`（ksuinit cpio，LZ4） | `a1a549323131b565ce3a8dfdcf714630bd27f243eedf113feb7eb994a7802dc1` |
+-| ksuinit cpio `kernelsu.ko`（vermagic `6.6.127 SMP preempt mod_unload modversions`） | `50ebef0daa5b3fa1ce0e4d3267db8cf25b22b2a49a867dc6fd99f71d2f3efeb3` |
+-| ksuinit cpio `init`（静态 ksuinit） | `b0ae99c7eabcd470262b88cc8ee8c0be41376c5dccc084ac925aa06e4eedecf8` |
+-| `ksu_config` | `allow_shell=1 bundled=1` |
+-| ksud x86_64（tiann 官方 v3.3.1 release） | `5324a1e8f2f3c74dc69624c4cd973fb9bc1d5da3614a2f2e694583f73bd13cbd` |
++| 固定输入 `initrd-std32680.img`（现被 `AVD/ramdisk.img` symlink 选中） | `040848482bd67497901c7dd073812eeb826d66bc3a3aa4f74dcae17478eb59e6` |
++| 冷启动后 `AVD/initrd`（emulator 重建） | `9116a586ff44f288848af7105deb22f2501e60061ff7267e1b2f1fb47326af94` |
++| 两者内嵌 `kernelsu.ko`（= tiann 官方 v3.3.1 LKM） | `c15aadcdd9507bcd3f0ba88f70438f86cfc69317b6e7e63e89f7025710fe276f` |
++| 替换前旧模块（Next 时期，已被淘汰） | `50ebef0daa5b3fa1ce0e4d3267db8cf25b22b2a49a867dc6fd99f71d2f3efeb3` |
++| pristine ramdisk 备份（未动） | `e1e798efba67b02c6813946283d94c6a33e55a30514865e1efe4b9b0c81fbac0` |
++| ksud x86_64（tiann 官方 v3.3.1） | `5324a1e8f2f3c74dc69624c4cd973fb9bc1d5da3614a2f2e694583f73bd13cbd` |
+ | 管理器 APK `KernelSU_v3.3.1_32680-release.apk` | `b4a059ace71de2fa65cc7f12b1c58d55fc23ab25e057ee4230ce779742abe450` |
+-| tiann 官方 `lkm-x86_64-android15-6.6_kernelsu.ko`（备用，未加载；AVD 走 ksuinit 内嵌模块） | `c15aadcdd9507bcd3f0ba88f70438f86cfc69317b6e7e63e89f7025710fe276f` |
+ 
+-## 加载路径
++## 启动形态
+ 
+-1. `HChenX/KernelSU-AVD`（ksuAVD.sh）补丁 pristine ramdisk，生成 `initrd`（LZ4 cpio：静态 `init`（ksuinit）+ `kernelsu.ko` + `ksu_config`）。
+-2. 模拟器用 `-initrd` 加载 ksuinit，`ksu_config allow_shell=1 bundled=1`，启动时 insmod 内嵌 LKM，日志 `load kernelsu with params "allow_shell=1 bundled=1"`。
+-3. `ksud install`（tiann v3.3.1 官方 x86_64）安装 `/data/adb/ksu/bin/*` 和 `/system/bin/su`（KSU 的 su = ksud 前端；sucompat 拦截 open/exec 使 `/system/bin/su` 对 shell 可见可执行，`cat` 读不到属正常）。
+-4. 标准 `su 0`、`su -c` 走 KernelSU 判别：context `u:r:ksu:s0`。
++- 管理器 Working 的当前实例由 WSL 用户会话直接拉起：cwd `/home/rakan/dev/avd`，`-no-snapshot-load -no-snapshot-save -writable-system`，2560MB / 2 核，无 `-initrd`。
++- `systemd --user` unit 起不了这台模拟器（user manager 无 `/dev/kvm` 权限，报 `x86_64 emulation currently requires hardware acceleration`）；在解决 KVM 授权前，5582 用 detached 进程方式启动（`nohup setsid`，日志 `/tmp/ksu5582-emulator-*.log` 随启动清理）。
++- 共享 ADB 5037 全程未动（监听 pid 51730 前后一致）；5584 Next、5586 SukiSU、5580 Magisk 均未发送设备命令。
+ 
+-## 修复记录
++## 历史修复记录（2026-11-03 早前）
+ 
+-- 前一次把 Next 补丁 ramdisk 和 Next ksud 误用于 5582，`/data/adb/ksu/bin/busybox` 为 0 字节，`su 0` context 只落到 `u:r:su:s0`（AOSP setuid su 路径）。
+-- 修复：从 tiann 官方 v3.3.1 release 取 `ksud-x86_64-linux-android`，推送后 `ksud install`，重建 `/data/adb/ksu/bin`、重装 `/system/bin/su`。
+-- 复测 `su 0 id -Z` = `u:r:ksu:s0`；busybox 完整；ksud `runtime_mode: lkm`。
++- 更早一次把 Next 补丁 ramdisk 和 Next ksud 误用于 5582，`/data/adb/ksu/bin/busybox` 为 0 字节，`su 0` 只落到 `u:r:su:s0`；后用 tiann 官方 v3.3.1 ksud 重建 userspace，`su 0` 回到 `u:r:ksu:s0`，但内核侧仍是 33355（本文件此前「不通过」的原因）。
++- 本次替换内核侧输入后，该 userspace 修复依然有效：`/data/adb/ksu/bin/{busybox,ksud,resetprop}` 完整，`/system/bin/su` 为 ksud 前端。
+ 
+ ## 边界
+ 
+-- 该 AVD 实际加载的 LKM 来自 ksuinit cpio（vermagic 6.6.127），非 tiann release 的 `lkm-*.ko`（BuildID 不同）；两者同为 KernelSU 源码构建，运行时版本以 `su -V` / `ksud --version` 为准。
+-- `su 10234 -c id` / `su 10235 -c id` 只是 sucompat uid 模拟，不代表 App 授权矩阵；App 授权由管理器（uid 10150）判定，留待统一 dsh-Su APK 验收。
+-- 工作树脚本：`tooling/lab/kernelsu.sh`（setup / patch / start / wait / verify / status / stop）。
++- 内核标识、ksud、管理器三方 32680 一致，manager Working 已由截图证实；「标准 KernelSU 实验台」成立。
++- App 授权矩阵未完成：uid 10151 尚未在管理器获得授权，`adb run-as` 模拟 App UID 执行 `su` 返回 127（su 不可见/拒绝）。真实 in-App su（libsu RootService 链路）属 dsh-Su APK 统一验收，不在本 lab 边界内。
++- `su 10234 -c id` 之类的 sucompat uid 模拟不代表 App 授权。
++- 工作树脚本：`tooling/lab/kernelsu.sh`（setup / patch / start / wait / verify / status / stop）；本次修复脚本：`/home/rakan/dev/avd/{repair-verify,coldboot-verify,finish-ksu5582-verification}.sh`、检查脚本 `inspect-ksu5582-initrd.sh`、`inspect-ramdisk-input.sh`。

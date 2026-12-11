@@ -1,0 +1,13 @@
+diff --git a/notes/INDEX.md b/notes/INDEX.md
+index c8faec48..8006eed1 100644
+--- a/notes/INDEX.md
++++ b/notes/INDEX.md
+@@ -15,3 +15,8 @@
+ - 当前尚未修改运行时，尚未进行 root 真机验证。
+ - [原生模拟器状态](native-emulator-status.md)：5580/5582 未运行，5584 KernelSU 3.4.2 root 可用，5586 在线装 SukiSU 管理器但 su 形态差异待核。
+ - [探针验收修正](emulator-lab.md)：原两次 cleanup=clean 结论不实；探针与 common 读取失败/缺失 cgroup.kill/清理失败现已硬失败，负向用例见 tooling/lab/test-probe-capabilities.sh。
++- [Suki 正常 Main 验收](sukisu-main-smoke-status.md)：5586 e7b7/f522 安装时间线、设备端 hash、guest 重启后 PM 丢包证据与脚本入口 tooling/lab/sukisu-main-smoke.sh。
++
++- [Suki 62/63 模拟器验收](sukisu-apk-status.md)：62 版 root/MCP/权限/lifecycle 结果与 63 文件权限、reset/upgrade、启动取消的原生 UI 验收入口。
++- [Next 5584 native acceptance](lab-next-native-acceptance.md)：VC11031063 历史验收、VC11031064 权限基线与 manifest-only Impeller opt-out 对照；Next VM 留在运行状态。
++
